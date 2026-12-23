@@ -8,6 +8,7 @@ import pytest
 
 from backend.skazogran.config import Settings
 from backend.skazogran.main import create_app
+from backend.skazogran.services.providers import GMResponse
 
 
 @pytest.fixture
@@ -154,7 +155,8 @@ async def test_host_is_first_player_and_approved_memory_is_shared(client):
     started = await client.post(f"/api/lobbies/{code}/start", headers=headers)
     assert started.status_code == 200, started.text
     state = (await client.get(f"/api/lobbies/{code}", headers=headers)).json()
-    assert state["current_turn_player_id"] == room["player_id"]
+    assert state["turn_mode"] == "exploration"
+    assert state["current_turn_player_id"] is None
     action = await client.post(f"/api/lobbies/{code}/actions", headers=headers, json={
         "text": "Я вхожу в заставу", "idempotency_key": str(uuid.uuid4()),
     })
@@ -182,12 +184,18 @@ async def test_public_room_creation_requires_configured_key(tmp_path):
     settings = Settings(data_dir=tmp_path, llm_provider="mock", creation_key="only-host", rate_limit_per_minute=1000)
     app = create_app(settings)
     async with app.router.lifespan_context(app):
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as session:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as session:
             payload = {"name": "Тихий зал", "host_name": "Олег"}
             assert (await session.post("/api/lobbies", json=payload)).status_code == 403
             assert (await session.post("/api/lobbies", json=payload, headers={"X-Creation-Key": "wrong"})).status_code == 403
             result = await session.post("/api/lobbies", json=payload, headers={"X-Creation-Key": "only-host"})
             assert result.status_code == 201
+            ticket = (await session.post("/api/creation-ticket")).json()["key"]
+            assert (await session.post("/api/lobbies", json=payload, headers={"X-Creation-Key": ticket})).status_code == 201
+            assert (await session.post("/api/lobbies", json=payload, headers={"X-Creation-Key": ticket})).status_code == 403
+            assert (await session.post("/api/creation-ticket", headers={"CF-Connecting-IP": "198.51.100.1"})).status_code == 403
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=("198.51.100.1", 12345)), base_url="http://localhost") as remote:
+            assert (await remote.post("/api/creation-ticket")).status_code == 403
 
 
 @pytest.mark.asyncio
@@ -205,15 +213,15 @@ async def test_inventory_and_journal_are_server_authoritative(client):
     assert model["provider"] == "mock"
     journal = (await client.get(f"/api/lobbies/{code}/journal", headers=headers)).json()
     assert any(item["name"] == "Вейра" for item in journal["discoveries"])
-    assert (await client.post(f"/api/lobbies/{code}/inventory", headers=headers, json={"operation": "take", "item": "Драконий меч"})).status_code == 404
+    assert (await client.post(f"/api/lobbies/{code}/inventory", headers=headers, json={"operation": "take", "item": "Драконий меч"})).status_code == 409
     assert (await client.post(f"/api/lobbies/{code}/inventory", headers=headers, json={"operation": "take", "item": "Старый ключ"})).status_code == 409
     taken = await client.post(f"/api/lobbies/{code}/inventory", headers=headers, json={"operation": "take", "item": "Факел"})
     assert taken.status_code == 200, taken.text
     assert (await client.post(f"/api/lobbies/{code}/inventory", headers=headers, json={"operation": "take", "item": "Факел"})).status_code == 409
     state = (await client.get(f"/api/lobbies/{code}", headers=headers)).json()
     assert state["players"][0]["character"]["inventory"].count("Факел") == 1
-    assert state["scene_items"] == ["Верёвка"]
-    bought = await client.post(f"/api/lobbies/{code}/inventory", headers=headers, json={"operation": "buy", "item": "Лечебная трава"})
+    assert state["scene_items"] == ["Верёвка", "Кружка"]
+    bought = await client.post(f"/api/lobbies/{code}/actions", headers=headers, json={"text": "Покупаю лечебную траву", "idempotency_key": str(uuid.uuid4())})
     assert bought.status_code == 200
     state = (await client.get(f"/api/lobbies/{code}", headers=headers)).json()
     assert state["players"][0]["character"]["gold"] == 6
@@ -226,6 +234,56 @@ async def test_inventory_and_journal_are_server_authoritative(client):
     assert (await client.post(f"/api/lobbies/{code}/scene-image", headers=headers)).status_code == 409
     assert (await client.post(f"/api/lobbies/{code}/control", headers=headers, json={"action": "finish"})).status_code == 200
     assert (await client.post(f"/api/lobbies/{code}/inventory", headers=headers, json={"operation": "drop", "item": "Факел"})).status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_exploration_waits_for_everyone_then_gm_starts_and_ends_combat(client, monkeypatch):
+    room = await create_room(client)
+    code = room["code"]
+    host = {"Authorization": f"Bearer {room['host_token']}"}
+    joined = (await client.post(f"/api/join/{code}", json={"name": "Игрок", "password": "moon"})).json()
+    guest = {"Authorization": f"Bearer {joined['player_token']}"}
+    await client.post(f"/api/lobbies/{code}/players/{joined['player_id']}/decision", json={"approved": True}, headers=host)
+    hero = {"ancestry": "dwarf", "character_class": "fighter", "background": "soldier", "goal": "Сберечь долину", "abilities": {"str": 15, "dex": 10, "con": 14, "int": 8, "wis": 12, "cha": 13}}
+    assert (await client.post(f"/api/lobbies/{code}/character", headers=host, json={**hero, "name": "Торин"})).status_code == 200
+    assert (await client.post(f"/api/lobbies/{code}/character", headers=guest, json={**hero, "name": "Борин"})).status_code == 200
+    calls = []
+    async def narrate(context):
+        calls.append(context)
+        return GMResponse(narration="Угроза приближается.", combat=False if context.get("opening") or len(calls) == 3 else True)
+    monkeypatch.setattr(client._transport.app.state.provider, "narrate", narrate)
+    assert (await client.post(f"/api/lobbies/{code}/start", headers=host)).status_code == 200
+    first = await client.post(f"/api/lobbies/{code}/actions", headers=host, json={"text": "Осматриваю дверь", "idempotency_key": str(uuid.uuid4())})
+    assert first.json()["waiting"] is True
+    assert len(calls) == 1
+    state = (await client.get(f"/api/lobbies/{code}", headers=host)).json()
+    assert state["submitted_player_ids"] == [room["player_id"]]
+    assert (await client.post(f"/api/lobbies/{code}/actions", headers=guest, json={"text": "Слушаю за дверью", "idempotency_key": str(uuid.uuid4())})).status_code == 200
+    assert len(calls) == 2 and len(calls[-1]["actions"]) == 2
+    state = (await client.get(f"/api/lobbies/{code}", headers=host)).json()
+    assert state["turn_mode"] == "combat" and state["current_turn_player_id"] == room["player_id"]
+    assert (await client.post(f"/api/lobbies/{code}/actions", headers=guest, json={"text": "Атакую", "idempotency_key": str(uuid.uuid4())})).status_code == 409
+    assert (await client.post(f"/api/lobbies/{code}/actions", headers=host, json={"text": "Атакую", "idempotency_key": str(uuid.uuid4())})).status_code == 200
+    state = (await client.get(f"/api/lobbies/{code}", headers=host)).json()
+    assert state["turn_mode"] == "exploration" and state["current_turn_player_id"] is None
+    assert (await client.post(f"/api/lobbies/{code}/actions", headers=host, json={"text": "Жду спутника", "idempotency_key": str(uuid.uuid4())})).json()["waiting"] is True
+    assert (await client.post(f"/api/lobbies/{code}/round/skip", headers=guest)).status_code == 403
+    assert (await client.post(f"/api/lobbies/{code}/round/skip", headers=host)).status_code == 200
+    state = (await client.get(f"/api/lobbies/{code}", headers=host)).json()
+    assert state["submitted_player_ids"] == []
+
+
+@pytest.mark.asyncio
+async def test_only_host_can_delete_and_existing_tokens_reenter(client):
+    room = await create_room(client)
+    code = room["code"]
+    host = {"Authorization": f"Bearer {room['host_token']}"}
+    joined = (await client.post(f"/api/join/{code}", json={"name": "Игрок", "password": "moon"})).json()
+    guest = {"Authorization": f"Bearer {joined['player_token']}"}
+    assert (await client.get(f"/api/lobbies/{code}", headers=guest)).status_code == 200
+    assert (await client.delete(f"/api/lobbies/{code}", headers=guest)).status_code == 403
+    assert (await client.delete(f"/api/lobbies/{code}", headers=host)).json()["deleted"] is True
+    assert (await client.get(f"/api/lobbies/{code}", headers=guest)).status_code == 401
 
 
 @pytest.mark.asyncio

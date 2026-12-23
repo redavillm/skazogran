@@ -33,6 +33,8 @@ class GMResponse(BaseModel):
     npc_lines: list[dict[str, str]] = []
     suggestions: list[str] = []
     discoveries: list[dict[str, str]] = []
+    combat: bool | None = None
+    surroundings: list[str] | None = None
 
 
 class GMProvider(ABC):
@@ -94,7 +96,7 @@ class OpenAICompatibleProvider(GMProvider):
         body = {
             "model": self.settings.llm_model,
             "temperature": 0.75,
-            "max_tokens": 800,
+            "max_tokens": min(1400, 800 + 100 * max(0, len(context.get("actions", [])) - 1)),
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": self.system_prompt},
@@ -213,6 +215,8 @@ class OpenAICompatibleProvider(GMProvider):
             if isinstance(discovery, dict):
                 discoveries.append({key: value for key, value in discovery.items() if isinstance(key, str) and isinstance(value, str)})
         payload["discoveries"] = discoveries
+        if "surroundings" in payload:
+            payload["surroundings"] = [item.strip()[:60] for item in as_list(payload["surroundings"]) if isinstance(item, str) and item.strip()][:8]
         return GMResponse.model_validate(payload)
 
 

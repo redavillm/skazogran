@@ -14,6 +14,7 @@ def test_gm_response_accepts_string_npc_lines_and_suggestions():
         "narration": "Тая закрывает дверь и отвечает на вопрос.",
         "npc_lines": ["Не спеши.", "Считай, что платил зря."],
         "suggestions": {"text": "Спросить о плате"},
+        "surroundings": "Старый стол",
     }, ensure_ascii=False))
     assert response.narration == "Тая закрывает дверь и отвечает на вопрос."
     assert response.npc_lines == [
@@ -21,6 +22,7 @@ def test_gm_response_accepts_string_npc_lines_and_suggestions():
         {"speaker": "Персонаж", "text": "Считай, что платил зря."},
     ]
     assert response.suggestions == ["Спросить о плате"]
+    assert response.surroundings == ["Старый стол"]
 
 
 def test_gm_response_accepts_single_npc_object_and_wrapped_json():

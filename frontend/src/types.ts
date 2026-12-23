@@ -38,11 +38,14 @@ export interface Lobby {
   status: 'waiting' | 'ready' | 'active' | 'paused' | 'finished'
   invite_open: boolean
   current_turn_player_id: string | null
+  turn_mode: 'exploration' | 'combat'
+  submitted_player_ids: string[]
   players: Player[]
   campaign?: Record<string, unknown> | null
   provider?: string
   invite_url?: string
   scene_items?: string[]
+  surroundings?: string[]
   shop_items?: string[]
   merchant_present?: boolean
   item_catalog?: Record<string, { price: number; weight: number }>

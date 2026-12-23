@@ -31,10 +31,12 @@ function Brand({ compact = false }: { compact?: boolean }) {
 
 function Landing() {
   const setSession = useAppStore((s) => s.setSession)
+  const savedSessions = useAppStore((s) => s.savedSessions)
   const [mode, setMode] = useState<'home' | 'host' | 'join'>(pathCode() ? 'join' : 'home')
   const [code, setCode] = useState(pathCode() ?? '')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [creationKey, setCreationKey] = useState('')
   const [model, setModel] = useState<{ provider: string; model: string; available: boolean } | null>(null)
   useEffect(() => {
     let active = true
@@ -70,6 +72,18 @@ function Landing() {
     } catch (e) { setError(friendlyError(e)) } finally { setBusy(false) }
   }
 
+  async function generateCreationKey() {
+    setError('')
+    try { setCreationKey((await api.creationTicket()).key) } catch (e) { setError(friendlyError(e)) }
+  }
+
+  function reopen(code: string) {
+    const saved = savedSessions.find((item) => item.code === code)
+    if (!saved) return
+    setSession(saved)
+    window.history.pushState({}, '', `/lobby/${code}`)
+  }
+
   return <main className="landing-shell">
     <nav className="landing-nav"><Brand /><span className="local-badge"><Shield size={14} /> Данные остаются у вас</span></nav>
     {mode === 'home' ? <section className="hero-grid">
@@ -82,6 +96,7 @@ function Landing() {
           <button className="button primary large" onClick={() => setMode('host')}><Crown size={18} /> Создать кампанию</button>
           <button className="button ghost large" onClick={() => setMode('join')}><DoorOpen size={18} /> Войти по коду</button>
         </div>
+        {savedSessions.length > 0 && <div className="recent-campaigns"><strong>Ваши кампании</strong>{savedSessions.map((item) => <button key={item.code} className="button ghost" onClick={() => reopen(item.code)}>{item.name || item.code} · продолжить</button>)}</div>}
         <div className="feature-row">
           <span><LockKeyhole /> Без облака</span><span><Users /> 1–8 игроков</span><span><Dices /> SRD 5.1</span>
         </div>
@@ -102,7 +117,8 @@ function Landing() {
           <label>Ваше имя за игровым столом<input name="host_name" required minLength={2} placeholder="Олег" /></label>
           <div className="split"><label>Мест<select name="max_players" defaultValue="5"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option></select></label><label>Сложность<select name="difficulty" defaultValue="hard"><option value="normal">Normal</option><option value="hard">Hard</option><option value="nightmare">Nightmare</option></select></label></div>
           <label>Короткое описание<input name="description" placeholder="Опасная экспедиция на границе мира" /></label>
-          <label>Ключ создания кампании, если задан на сервере<input name="creation_key" type="password" autoComplete="off" placeholder="Только для владельца сервера" /></label>
+          <label>Ключ создания кампании, если задан на сервере<input name="creation_key" type="text" autoComplete="off" value={creationKey} onChange={(event) => setCreationKey(event.target.value)} placeholder="Только для владельца сервера" /></label>
+          {(location.hostname === '127.0.0.1' || location.hostname === 'localhost') && <button className="button ghost small" type="button" onClick={generateCreationKey}>Сгенерировать одноразовый ключ</button>}
           <label>Тон<input name="tone" defaultValue="Мрачное героическое фэнтези" /></label>
           <label>Что игроки знают о мире<textarea name="lore_public" rows={3} placeholder="Публичная вводная..." /></label>
           <details><summary>Секреты и безопасность</summary><div className="details-body"><label>Скрытая правда<textarea name="lore_secret" rows={3} placeholder="Только для Ведущего и хоста" /></label><div className="split"><label>Пароль<input name="password" type="password" /></label><label>Стоп-слово<input name="stop_word" defaultValue="стоп" /></label></div></div></details>
@@ -158,6 +174,18 @@ function CharacterBuilder({ code, token, onDone }: { code: string; token: string
   </div></div>
 }
 
+function CampaignMenu({ code, role }: { code: string; role: 'host' | 'player' }) {
+  const { session, clearSession, forgetSession } = useAppStore()
+  const [error, setError] = useState('')
+  function leave() { clearSession(); window.history.pushState({}, '', '/') }
+  async function remove() {
+    if (!session || !window.confirm('Удалить кампанию и все её данные без возможности восстановления?')) return
+    try { await api.deleteLobby(code, session.token); forgetSession(code); window.history.pushState({}, '', '/') }
+    catch (e) { setError(friendlyError(e)) }
+  }
+  return <details className="campaign-menu"><summary>Меню</summary><div><button onClick={leave}>Выйти из кампании</button>{role === 'host' && <button className="danger-action" onClick={remove}>Удалить кампанию</button>}{error && <small>{error}</small>}</div></details>
+}
+
 function WaitingRoom({ lobby, me, role, refresh }: { lobby: Lobby; me?: Player; role: 'host'|'player'; refresh: () => void }) {
   const session = useAppStore((s) => s.session)!
   const [error, setError] = useState('')
@@ -166,7 +194,7 @@ function WaitingRoom({ lobby, me, role, refresh }: { lobby: Lobby; me?: Player; 
   async function start() { try { await api.start(lobby.code, session.token); refresh() } catch (e) { setError(friendlyError(e)) } }
   return <div className="waiting-layout">
     <section className="waiting-main">
-      <span className="kicker">ЗАЛ ОЖИДАНИЯ</span><h1>{lobby.name}</h1><p>{lobby.description || lobby.lore_public || 'Мир ждёт своих героев.'}</p>
+      <CampaignMenu code={lobby.code} role={role} /><span className="kicker">ЗАЛ ОЖИДАНИЯ</span><h1>{lobby.name}</h1><p>{lobby.description || lobby.lore_public || 'Мир ждёт своих героев.'}</p>
       {role === 'player' && me?.status === 'pending' && <div className="status-panel"><Loader2 className="spin" /><div><strong>Хост получил вашу заявку</strong><span>Ожидаем одобрения. Эту страницу можно оставить открытой.</span></div></div>}
       {role === 'host' && <div className="invite-card"><div><span>КОД КОМНАТЫ</span><strong>{lobby.code}</strong></div><button className="copy-button" onClick={() => navigator.clipboard.writeText(invite)}><Copy /> Скопировать ссылку</button></div>}
       <div className="section-title"><Users /><span>Участники</span><small>{lobby.players.filter((p) => p.status !== 'denied').length}/{lobby.max_players}</small></div>
@@ -182,10 +210,10 @@ function WaitingRoom({ lobby, me, role, refresh }: { lobby: Lobby; me?: Player; 
   </div>
 }
 
-function EventCard({ event, speak }: { event: GameEvent; speak: (text: string) => void }) {
+function EventCard({ event, speak, onSuggestion }: { event: GameEvent; speak: (text: string) => void; onSuggestion: (text: string) => void }) {
   const p = event.payload
   if (event.kind === 'player_action') return <div className="action-card"><div className="avatar small">{String(p.character_name ?? p.player_name).slice(0,1)}</div><div><span>{String(p.character_name ?? p.player_name)}</span><p>{String(p.text)}</p></div></div>
-  if (event.kind === 'narration') return <article className="narration-card"><div className="narrator-label"><Feather /> ВЕДУЩИЙ <button onClick={() => speak(String(p.text))}><Volume2 /></button></div>{String(p.text).split('\n').map((line, i) => <p key={i}>{line}</p>)}{Array.isArray(p.suggestions) && p.suggestions.length > 0 && <div className="narration-hints"><small>МОЖНО ПОПРОБОВАТЬ</small>{p.suggestions.slice(0, 3).map((hint, i) => <span key={i}>{String(hint)}</span>)}</div>}</article>
+  if (event.kind === 'narration') return <article className="narration-card"><div className="narrator-label"><Feather /> ВЕДУЩИЙ <button onClick={() => speak(String(p.text))} title="Озвучить этот текст"><Volume2 /></button></div>{String(p.text).split('\n').map((line, i) => <p key={i}>{line}</p>)}{Array.isArray(p.suggestions) && p.suggestions.length > 0 && <div className="narration-hints"><small>МОЖНО ПОПРОБОВАТЬ</small>{p.suggestions.slice(0, 3).map((hint, i) => <button type="button" key={i} onClick={() => onSuggestion(String(hint))}>{String(hint)}</button>)}</div>}</article>
   if (event.kind === 'roll') return <div className={`roll-card ${p.success ? 'success' : 'fail'}`}><Dices /><div><strong>{String(p.check).toUpperCase()}</strong><span>d20: {String(p.die)} {Number(p.modifier) >= 0 ? '+' : ''}{String(p.modifier)} = <b>{String(p.total)}</b> · СЛ {String(p.dc)}</span></div><i>{p.success ? 'УСПЕХ' : 'НЕУДАЧА'}</i></div>
   if (event.kind === 'safety_pause') return <div className="safety-card"><CirclePause />{String(p.text)}</div>
   if (event.kind === 'provider_warning') return <div className="provider-notice"><Info />{String(p.text)}</div>
@@ -233,12 +261,13 @@ function MemoryPanel({ code, token, close }: { code: string; token: string; clos
   </section></div>
 }
 
-function WorldPanel({ code, token, mode, role, events, close }: { code: string; token: string; mode: 'map' | 'journal'; role: 'host' | 'player'; events: GameEvent[]; close: () => void }) {
+function WorldPanel({ code, token, mode, role, close }: { code: string; token: string; mode: 'map' | 'journal'; role: 'host' | 'player'; close: () => void }) {
   const [places, setPlaces] = useState<MapPlace[]>([])
   const [discoveries, setDiscoveries] = useState<Discovery[]>([])
+  const [summaries, setSummaries] = useState<string[]>([])
   const [error, setError] = useState('')
   const reload = useCallback(async () => {
-    try { const [map, journal] = await Promise.all([api.map(code, token), api.journal(code, token)]); setPlaces(map.places); setDiscoveries(journal.discoveries) }
+    try { const [map, journal] = await Promise.all([api.map(code, token), api.journal(code, token)]); setPlaces(map.places); setDiscoveries(journal.discoveries); setSummaries(journal.summaries) }
     catch (e) { setError(friendlyError(e)) }
   }, [code, token])
   useEffect(() => { reload() }, [reload])
@@ -250,7 +279,7 @@ function WorldPanel({ code, token, mode, role, events, close }: { code: string; 
   return <div className="memory-backdrop" onClick={close}><section className="memory-panel world-panel" onClick={(event) => event.stopPropagation()}>
     <div className="memory-heading"><div><span className="kicker">{mode === 'map' ? 'ПУТИ И МЕСТА' : 'ЗАПИСИ ОТРЯДА'}</span><h2>{mode === 'map' ? 'Карта мира' : 'Дневник путешествия'}</h2></div><button className="icon-button" onClick={close} title="Закрыть"><X /></button></div>
     {error && <div className="error-box">{error}</div>}
-    {mode === 'map' ? <><div className="map-board"><div className="map-road" />{places.map((place) => <div key={place.name} className="map-pin" style={{ left: `${place.x}%`, top: `${place.y}%` }} title={place.description}><span>✦</span><strong>{place.name}</strong></div>)}</div><p className="muted">Схематичная карта известных путей. Наведите на место для описания.</p>{role === 'host' && <form className="map-form" onSubmit={addPlace}><h3>Добавить место</h3><input name="name" required minLength={2} placeholder="Название" /><input name="description" required minLength={2} placeholder="Краткое описание" /><div className="split"><label>Позиция слева, %<input name="x" type="number" min="5" max="95" defaultValue="50" /></label><label>Позиция сверху, %<input name="y" type="number" min="5" max="95" defaultValue="50" /></label></div><button className="button primary">Отметить на карте</button></form>}</> : <><h3>Открытые места, персонажи и подсказки</h3>{discoveries.map((entry) => <div className="canon-entry" key={`${entry.kind}-${entry.name}`}><small>{entry.kind === 'place' ? 'МЕСТО' : entry.kind === 'person' ? 'ПЕРСОНАЖ' : 'ПОДСКАЗКА'}</small><strong>{entry.name}</strong><p>{entry.description}</p></div>)}<h3>Ход событий</h3>{events.filter((event) => ['world_intro','player_action','narration','inventory'].includes(event.kind)).slice(-20).reverse().map((event) => <div className="diary-line" key={event.id}><small>{event.kind === 'narration' ? 'ВЕДУЩИЙ' : event.kind === 'player_action' ? String(event.payload.character_name) : event.kind === 'inventory' ? 'ПРЕДМЕТ' : 'ВВЕДЕНИЕ'}</small><p>{String(event.payload.text ?? (event.kind === 'inventory' ? `${event.payload.character_name}: ${event.payload.operation} — ${event.payload.item}` : ''))}</p></div>)}</>}
+    {mode === 'map' ? <><div className="map-board"><div className="map-road" />{places.map((place) => <div key={place.name} className="map-pin" style={{ left: `${place.x}%`, top: `${place.y}%` }} title={place.description}><span>✦</span><strong>{place.name}</strong></div>)}</div><p className="muted">Схематичная карта известных путей. Наведите на место для описания.</p>{role === 'host' && <form className="map-form" onSubmit={addPlace}><h3>Добавить место</h3><input name="name" required minLength={2} placeholder="Название" /><input name="description" required minLength={2} placeholder="Краткое описание" /><div className="split"><label>Позиция слева, %<input name="x" type="number" min="5" max="95" defaultValue="50" /></label><label>Позиция сверху, %<input name="y" type="number" min="5" max="95" defaultValue="50" /></label></div><button className="button primary">Отметить на карте</button></form>}</> : <><h3>Важные тезисы</h3>{summaries.map((summary, index) => <div className="canon-entry" key={index}><p>{summary}</p></div>)}{summaries.length === 0 && <p className="muted">Здесь появятся итоги сцен, утверждённые хостом.</p>}<h3>Открытые места, персонажи и подсказки</h3>{discoveries.map((entry) => <div className="canon-entry" key={`${entry.kind}-${entry.name}`}><small>{entry.kind === 'place' ? 'МЕСТО' : entry.kind === 'person' ? 'ПЕРСОНАЖ' : 'ПОДСКАЗКА'}</small><strong>{entry.name}</strong><p>{entry.description}</p></div>)}</>}
   </section></div>
 }
 
@@ -262,9 +291,18 @@ function CharacterPanel({ lobby, me, token, close, refresh }: { lobby: Lobby; me
   const hero = me?.character
   if (!hero) return null
   const weight = (hero.inventory ?? []).reduce((total, item) => total + (lobby.item_catalog?.[item]?.weight ?? 1), 0)
-  async function act(operation: string, item: string) { setBusy(true); setError(''); try { await api.inventory(lobby.code, operation, item, token); await refresh() } catch (e) { setError(friendlyError(e)) } finally { setBusy(false) } }
   async function place() { setBusy(true); setError(''); try { await api.placeSceneItem(lobby.code, placedItem, token); await refresh() } catch (e) { setError(friendlyError(e)) } finally { setBusy(false) } }
-  return <div className="memory-backdrop" onClick={close}><section className="memory-panel character-panel" onClick={(event) => event.stopPropagation()}><div className="memory-heading"><div><span className="kicker">ЛИСТ ГЕРОЯ</span><h2>{hero.name}</h2></div><button className="icon-button" onClick={close}><X /></button></div><p className="muted">{ancestryNames[hero.ancestry]} · {classNames[hero.character_class]} · уровень {hero.level}</p><p>{hero.concept || hero.goal}</p><div className="character-vitals"><span>Здоровье <b>{hero.hp}/{hero.max_hp}</b></span><span>Защита <b>{hero.armor_class}</b></span><span>Монеты <b>{hero.gold ?? 10}</b></span></div><div className="ability-grid">{Object.entries(hero.abilities ?? {}).map(([key, value]) => <div className="ability-chip" key={key}><small>{key.toUpperCase()}</small><strong>{value}</strong></div>)}</div><h3>Рюкзак · вес {weight}/8</h3>{error && <div className="error-box">{error}</div>}{(hero.inventory ?? []).map((item, index) => <div className="item-row" key={`${item}-${index}`}><span>{item}</span><small>вес {lobby.item_catalog?.[item]?.weight ?? 1}</small><button disabled={busy} onClick={() => act('drop', item)}>Выбросить</button>{lobby.merchant_present && <button disabled={busy} onClick={() => act('sell', item)}>Продать</button>}</div>)}<h3>Рядом</h3>{lobby.scene_items?.map((item, index) => <div className="item-row" key={`${item}-${index}`}><span>{item}</span><button disabled={busy} onClick={() => act('take', item)}>Взять</button></div>)}{host && <div className="item-grant"><select value={placedItem} onChange={(event) => setPlacedItem(event.target.value)}>{Object.keys(lobby.item_catalog ?? {}).map((item) => <option key={item}>{item}</option>)}</select><button className="button ghost small" disabled={busy} onClick={place}>Положить рядом</button></div>}{lobby.merchant_present && <><h3>Торговец</h3>{lobby.shop_items?.map((item) => <div className="item-row" key={item}><span>{item}</span><small>{lobby.item_catalog?.[item]?.price} монет</small><button disabled={busy} onClick={() => act('buy', item)}>Купить</button><button disabled={busy} onClick={() => act('steal', item)}>Украсть</button></div>)}</>}<p className="muted">Предметы можно менять только в свой ход. Кража требует проверки и завершает ход.</p></section></div>
+  return <div className="memory-backdrop" onClick={close}><section className="memory-panel character-panel" onClick={(event) => event.stopPropagation()}>
+    <div className="memory-heading"><div><span className="kicker">ЛИСТ ГЕРОЯ</span><h2>{hero.name}</h2></div><button className="icon-button" onClick={close}><X /></button></div>
+    <p className="muted">{ancestryNames[hero.ancestry]} · {classNames[hero.character_class]} · уровень {hero.level}</p><p>{hero.concept || hero.goal}</p>
+    <div className="character-vitals"><span>Здоровье <b>{hero.hp}/{hero.max_hp}</b></span><span>Защита <b>{hero.armor_class}</b></span><span>Монеты <b>{hero.gold ?? 10}</b></span></div>
+    <div className="ability-grid">{Object.entries(hero.abilities ?? {}).map(([key, value]) => <div className="ability-chip" key={key}><small>{key.toUpperCase()}</small><strong>{value}</strong></div>)}</div>
+    <h3>Рюкзак · вес {weight}/8</h3>{(hero.inventory ?? []).map((item, index) => <div className="item-row" key={`${item}-${index}`}><span>{item}</span><small>вес {lobby.item_catalog?.[item]?.weight ?? 1}</small></div>)}
+    <h3>Рядом</h3><p className="muted">Окружение: {(lobby.surroundings ?? []).join(' · ') || 'ничего примечательного'}</p><p className="muted">Доступные предметы: {(lobby.scene_items ?? []).join(' · ') || 'нет'}</p>
+    {host && <div className="item-grant"><select value={placedItem} onChange={(event) => setPlacedItem(event.target.value)}>{Object.keys(lobby.item_catalog ?? {}).map((item) => <option key={item}>{item}</option>)}</select><button className="button ghost small" disabled={busy} onClick={place}>Положить рядом</button></div>}
+    {lobby.merchant_present && <><h3>У торговца</h3>{lobby.shop_items?.map((item) => <div className="item-row" key={item}><span>{item}</span><small>{lobby.item_catalog?.[item]?.price} монет</small></div>)}</>}
+    {error && <div className="error-box">{error}</div>}<p className="muted">Чтобы взять, выбросить, купить, продать или украсть, напишите действие в поле хода.</p>
+  </section></div>
 }
 
 function GameView({ lobby, me, refresh }: { lobby: Lobby; me?: Player; refresh: () => void }) {
@@ -279,30 +317,57 @@ function GameView({ lobby, me, refresh }: { lobby: Lobby; me?: Player; refresh: 
   const [imageBusy, setImageBusy] = useState(false)
   const [discoveries, setDiscoveries] = useState<Discovery[]>([])
   const feedRef = useRef<HTMLDivElement>(null)
-  const myTurn = !!session?.playerId && lobby.current_turn_player_id === session.playerId
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const lastSpokenId = useRef(0)
+  const submitted = !!session?.playerId && lobby.submitted_player_ids?.includes(session.playerId)
+  const myTurn = !!session?.playerId && (lobby.turn_mode === 'combat' ? lobby.current_turn_player_id === session.playerId : !submitted)
   useEffect(() => { if (session) api.journal(lobby.code, session.token).then((result) => setDiscoveries(result.discoveries)).catch(() => undefined) }, [lobby.code, session, events.length])
   const thinking = events.length > 0 && events[events.length - 1].kind === 'gm_thinking'
   useEffect(() => { feedRef.current?.scrollTo({ top: feedRef.current.scrollHeight, behavior: 'smooth' }) }, [events.length])
-  function speak(value: string) { if (!voice || !('speechSynthesis' in window)) return; speechSynthesis.cancel(); const utterance = new SpeechSynthesisUtterance(value); utterance.lang = 'ru-RU'; utterance.rate = .94; speechSynthesis.speak(utterance) }
+  function speak(value: string) {
+    if (!window.speechSynthesis || !window.SpeechSynthesisUtterance) { setError('Этот браузер не поддерживает озвучку текста'); return }
+    const synth = window.speechSynthesis
+    synth.cancel()
+    if (synth.paused) synth.resume()
+    const utterance = new SpeechSynthesisUtterance(value)
+    utterance.lang = 'ru-RU'; utterance.rate = .94
+    const russian = synth.getVoices().find((item) => item.lang.toLowerCase().startsWith('ru'))
+    if (russian) utterance.voice = russian
+    utterance.onerror = (event) => { if (event.error !== 'interrupted' && event.error !== 'canceled') setError('Не удалось озвучить текст. Проверьте голосовые пакеты браузера и звук.') }
+    synth.speak(utterance)
+  }
+  function toggleVoice() {
+    if (voice) { window.speechSynthesis?.cancel(); setVoice(false); return }
+    setVoice(true)
+    const latest = [...events].reverse().find((item) => item.kind === 'narration')
+    if (latest) { lastSpokenId.current = latest.id; speak(String(latest.payload.text)) }
+  }
+  useEffect(() => {
+    if (!voice) return
+    const latest = [...events].reverse().find((item) => item.kind === 'narration')
+    if (latest && latest.id > lastSpokenId.current) { lastSpokenId.current = latest.id; speak(String(latest.payload.text)) }
+  }, [voice, events.length])
+  function chooseSuggestion(value: string) { setText(value); textareaRef.current?.focus() }
   async function send(event: FormEvent) { event.preventDefault(); if (!text.trim() || !session) return; setBusy(true); setError(''); const value = text.trim(); setText(''); try { await api.action(lobby.code, value, crypto.randomUUID(), session.token); refresh() } catch (e) { setError(friendlyError(e)); setText(value) } finally { setBusy(false) } }
   async function control(action: string) { if (!session) return; try { await api.control(lobby.code, action, session.token); refresh() } catch (e) { setError(friendlyError(e)) } }
+  async function skipRound() { if (!session) return; try { await api.skipRound(lobby.code, session.token); refresh() } catch (e) { setError(friendlyError(e)) } }
   async function illustrate() { if (!session) return; setImageBusy(true); setError(''); try { await api.generateSceneImage(lobby.code, session.token); await refresh() } catch (e) { setError(friendlyError(e)) } finally { setImageBusy(false) } }
   const current = lobby.players.find((p) => p.id === lobby.current_turn_player_id)
   return <div className="game-shell">
-    <header className="game-header"><Brand compact /><div className="campaign-name"><span>{lobby.name}</span><small>{lobby.status === 'paused' ? 'ПАУЗА' : lobby.status === 'finished' ? 'КАМПАНИЯ ЗАВЕРШЕНА' : lobby.tone}</small></div><div className="header-actions"><button className="icon-button" onClick={() => setCharacterOpen(true)} title="Герой"><Backpack /></button><button className="icon-button" onClick={() => setWorldOpen('map')} title="Карта"><MapIcon /></button><button className="icon-button" onClick={() => setWorldOpen('journal')} title="Дневник"><ScrollText /></button><button className={`icon-button ${voice ? 'active' : ''}`} onClick={() => setVoice(!voice)} title="Озвучка">{voice ? <Volume2 /> : <VolumeX />}</button>{session?.role === 'host' && <><button className="button ghost small" onClick={illustrate} disabled={imageBusy} title="Создать иллюстрацию сцены">{imageBusy ? <Loader2 className="spin" /> : <Sparkles />} Иллюстрация</button><button className="button ghost small" onClick={() => setMemoryOpen(true)}><BookOpen /> Летопись</button>{lobby.status !== 'finished' && <button className="button ghost small" onClick={() => control(lobby.status === 'paused' ? 'resume' : 'pause')}>{lobby.status === 'paused' ? <Play /> : <CirclePause />}{lobby.status === 'paused' ? 'Продолжить' : 'Пауза'}</button>}{lobby.status === 'paused' && <button className="button ghost small" onClick={() => control('finish')}>Завершить</button>}</>}</div></header>
-    <aside className="party-sidebar"><span className="kicker">ОТРЯД</span>{lobby.players.filter((p) => p.status === 'ready').map((player) => <div className={`party-member ${player.id === lobby.current_turn_player_id ? 'turn' : ''}`} key={player.id}><div className="avatar">{(player.character?.name || player.name).slice(0,1)}</div><div><strong>{player.character?.name}</strong><span>{classNames[player.character?.character_class ?? '']} · ур. 1</span>{player.character?.hp && <div className="hp"><i style={{width: `${(player.character.hp/(player.character.max_hp || 1))*100}%`}}/></div>}</div>{player.id === lobby.current_turn_player_id && <ChevronRight />}</div>)}<div className="sidebar-divider"/><span className="kicker">ЗАПОМНИЛИ</span>{discoveries.slice(-10).reverse().map((entry) => <div className="discovery-tip" key={`${entry.kind}-${entry.name}`} tabIndex={0}><span>{entry.kind === 'person' ? '♟' : entry.kind === 'place' ? '⌂' : '✦'} {entry.name}</span><div className="discovery-popover">{entry.description}</div></div>)}<button className="sidebar-link" onClick={() => setWorldOpen('journal')}>Весь дневник →</button></aside>
-    <main className="story-column"><div className="scene-top"><span>ЛЕТОПИСЬ ПУТИ</span><small>{thinking ? 'Ведущий думает…' : 'Ваш выбор меняет мир'}</small></div><div className="event-feed" ref={feedRef}>{events.filter((event) => event.kind !== 'gm_thinking' || event.id === events[events.length - 1]?.id).map((event) => <EventCard key={event.id} event={event} speak={speak} />)}{events.length === 0 && <div className="loading-story"><Loader2 className="spin"/> Ведущий раскрывает сцену…</div>}</div>
-      <div className="composer-wrap">{error && <div className="composer-error">{error}</div>}<div className={`turn-banner ${myTurn ? 'mine' : ''}`}>{lobby.status === 'finished' ? 'Кампания завершена — начните новую историю в той же вселенной' : lobby.status === 'paused' ? 'Игра на паузе' : myTurn ? 'Ваш ход' : `Ход: ${current?.character?.name || current?.name || '—'}`}</div><form className="composer" onSubmit={send}><MessageSquareText/><textarea value={text} onChange={(e) => setText(e.target.value)} placeholder={lobby.status === 'finished' ? 'История завершена' : myTurn ? 'Опишите любое действие…' : 'Дождитесь своего хода…'} disabled={!myTurn || busy || lobby.status !== 'active'} rows={2}/><button disabled={!myTurn || !text.trim() || busy || lobby.status !== 'active'}>{busy ? <Loader2 className="spin"/> : <ChevronRight/>}</button></form><small className="composer-hint">Свободный ввод · Сервер сам определит, нужен ли бросок · Стоп-слово ставит игру на паузу</small></div>
+    <header className="game-header"><Brand compact /><div className="campaign-name"><span>{lobby.name}</span><small>{lobby.status === 'paused' ? 'ПАУЗА' : lobby.status === 'finished' ? 'КАМПАНИЯ ЗАВЕРШЕНА' : lobby.tone}</small></div><div className="header-actions"><button className="icon-button" onClick={() => setCharacterOpen(true)} title="Герой"><Backpack /></button><button className="icon-button" onClick={() => setWorldOpen('map')} title="Карта"><MapIcon /></button><button className="icon-button" onClick={() => setWorldOpen('journal')} title="Дневник"><ScrollText /></button><button className={`icon-button ${voice ? 'active' : ''}`} onClick={toggleVoice} title="Автоматическая озвучка">{voice ? <Volume2 /> : <VolumeX />}</button>{session?.role === 'host' && <><button className="button ghost small" onClick={illustrate} disabled={imageBusy} title="Создать иллюстрацию сцены">{imageBusy ? <Loader2 className="spin" /> : <Sparkles />} Иллюстрация</button><button className="button ghost small" onClick={() => setMemoryOpen(true)}><BookOpen /> Летопись</button>{lobby.status !== 'finished' && <button className="button ghost small" onClick={() => control(lobby.status === 'paused' ? 'resume' : 'pause')}>{lobby.status === 'paused' ? <Play /> : <CirclePause />}{lobby.status === 'paused' ? 'Продолжить' : 'Пауза'}</button>}{lobby.status === 'paused' && <button className="button ghost small" onClick={() => control('finish')}>Завершить</button>}</>}<CampaignMenu code={lobby.code} role={session?.role ?? 'player'} /></div></header>
+    <aside className="party-sidebar"><span className="kicker">ОТРЯД</span>{lobby.players.filter((p) => p.status === 'ready').map((player) => <div className={`party-member ${player.id === lobby.current_turn_player_id ? 'turn' : ''}`} key={player.id}><div className="avatar">{(player.character?.name || player.name).slice(0,1)}</div><div><strong>{player.character?.name}</strong><span>{classNames[player.character?.character_class ?? '']} · ур. 1</span>{player.character?.hp && <div className="hp"><i style={{width: `${(player.character.hp/(player.character.max_hp || 1))*100}%`}}/></div>}</div>{player.id === lobby.current_turn_player_id && <ChevronRight />}</div>)}{session?.role === 'host' && lobby.status === 'active' && (lobby.turn_mode === 'combat' || lobby.submitted_player_ids?.length > 0) && <button className="sidebar-link" onClick={skipRound}>Пропустить ожидающих →</button>}<div className="sidebar-divider"/><span className="kicker">ЗАПОМНИЛИ</span>{discoveries.slice(-10).reverse().map((entry) => <div className="discovery-tip" key={`${entry.kind}-${entry.name}`} tabIndex={0}><span>{entry.kind === 'person' ? '♟' : entry.kind === 'place' ? '⌂' : '✦'} {entry.name}</span><div className="discovery-popover">{entry.description}</div></div>)}<button className="sidebar-link" onClick={() => setWorldOpen('journal')}>Весь дневник →</button></aside>
+    <main className="story-column"><div className="scene-top"><span>{lobby.turn_mode === 'combat' ? 'БОЕВАЯ СЦЕНА' : 'ОБЩИЙ РАУНД'}</span><small>{thinking ? 'Ведущий думает…' : lobby.turn_mode === 'combat' ? 'Действуйте по очереди' : 'Каждый описывает действие'}</small></div><div className="event-feed" ref={feedRef}>{events.filter((event) => event.kind !== 'gm_thinking' || event.id === events[events.length - 1]?.id).map((event) => <EventCard key={event.id} event={event} speak={speak} onSuggestion={chooseSuggestion} />)}{events.length === 0 && <div className="loading-story"><Loader2 className="spin"/> Ведущий раскрывает сцену…</div>}</div>
+      <div className="composer-wrap">{error && <div className="composer-error">{error}</div>}<div className={`turn-banner ${myTurn ? 'mine' : ''}`}>{lobby.status === 'finished' ? 'Кампания завершена — начните новую историю в той же вселенной' : lobby.status === 'paused' ? 'Игра на паузе' : lobby.turn_mode === 'combat' ? myTurn ? 'Ваш боевой ход' : `Ход: ${current?.character?.name || current?.name || '—'}` : submitted ? 'Действие записано — ждём остальных' : 'Опишите своё действие'}</div><form className="composer" onSubmit={send}><MessageSquareText/><textarea ref={textareaRef} value={text} onChange={(e) => setText(e.target.value)} placeholder={lobby.status === 'finished' ? 'История завершена' : myTurn ? 'Опишите действие, покупку или предмет…' : 'Дождитесь следующего раунда…'} disabled={!myTurn || busy || lobby.status !== 'active'} rows={2}/><button disabled={!myTurn || !text.trim() || busy || lobby.status !== 'active'}>{busy ? <Loader2 className="spin"/> : <ChevronRight/>}</button></form><small className="composer-hint">Покупку, кражу и предметы описывайте словами · Стоп-слово ставит игру на паузу</small></div>
     </main>
     <aside className="scene-sidebar"><span className="kicker">ВАШ ГЕРОЙ</span><button className="hero-sheet-button" onClick={() => setCharacterOpen(true)}><div className="avatar">{me?.character?.name.slice(0,1) || '•'}</div><div><strong>{me?.character?.name || 'Герой'}</strong><span>{classNames[me?.character?.character_class ?? '']}</span></div><ChevronRight /></button><div className="scene-stat"><Shield/><div><strong>Здоровье и защита</strong><span>{me?.character?.hp}/{me?.character?.max_hp} ОЗ · КД {me?.character?.armor_class}</span></div></div><div className="scene-stat"><Coins/><div><strong>Монеты</strong><span>{me?.character?.gold ?? 10}</span></div></div><button className="sidebar-link" onClick={() => setCharacterOpen(true)}><Backpack size={15}/> Инвентарь и характеристики →</button><div className="rule-note"><strong>Честная игра</strong><p>Опасность видна заранее. Предметы и монеты меняет только сервер.</p></div></aside>
     {memoryOpen && session?.role === 'host' && <MemoryPanel code={lobby.code} token={session.token} close={() => setMemoryOpen(false)} />}
-    {worldOpen && session && <WorldPanel code={lobby.code} token={session.token} role={session.role} mode={worldOpen} events={events} close={() => setWorldOpen(null)} />}
+    {worldOpen && session && <WorldPanel code={lobby.code} token={session.token} role={session.role} mode={worldOpen} close={() => setWorldOpen(null)} />}
     {characterOpen && session && <CharacterPanel lobby={lobby} me={me} token={session.token} close={() => setCharacterOpen(false)} refresh={refresh} />}
   </div>
 }
 
 function SessionApp() {
-  const { session, lobby, setLobby, events, lastEventId, addEvents, clearSession } = useAppStore()
+  const { session, lobby, setLobby, events, lastEventId, addEvents, forgetSession } = useAppStore()
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
   const eventCursor = useRef(lastEventId)
@@ -312,9 +377,9 @@ function SessionApp() {
     try {
       const [nextLobby, nextEvents] = await Promise.all([api.lobby(session.code, session.token), api.events(session.code, eventCursor.current, session.token)])
       setLobby(nextLobby); addEvents(nextEvents.events, nextEvents.last_id); setError('')
-    } catch (e) { setError(friendlyError(e)); if (e instanceof ApiError && [401,403].includes(e.status)) clearSession() }
+    } catch (e) { setError(friendlyError(e)); if (e instanceof ApiError && [401,403].includes(e.status)) forgetSession(session.code) }
     finally { setLoading(false) }
-  }, [session, setLobby, addEvents, clearSession])
+  }, [session, setLobby, addEvents, forgetSession])
   useEffect(() => { refresh(); const timer = window.setInterval(refresh, 4000); return () => clearInterval(timer) }, [refresh])
   useEffect(() => {
     if (!session) return

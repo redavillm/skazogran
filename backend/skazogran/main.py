@@ -8,6 +8,7 @@ import logging
 import math
 import re
 import secrets
+import shutil
 import time
 import uuid
 from collections import defaultdict, deque
@@ -51,12 +52,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     hub = ConnectionHub()
     provider = build_provider(cfg)
     universe_lock = asyncio.Lock()
+    action_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+    creation_tickets: set[str] = set()
     item_catalog = {
         "Дорожный набор": {"price": 5, "weight": 2},
         "Факел": {"price": 1, "weight": 1},
         "Верёвка": {"price": 3, "weight": 2},
         "Лечебная трава": {"price": 4, "weight": 1},
         "Старый ключ": {"price": 0, "weight": 1},
+        "Кружка": {"price": 1, "weight": 1},
     }
 
     @asynccontextmanager
@@ -73,7 +77,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         CORSMiddleware,
         allow_origins=cfg.origins,
         allow_credentials=False,
-        allow_methods=["GET", "POST"],
+        allow_methods=["GET", "POST", "DELETE"],
         allow_headers=["Authorization", "Content-Type"],
     )
 
@@ -197,12 +201,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "status": lobby["status"],
             "invite_open": bool(lobby["invite_open"]),
             "current_turn_player_id": lobby["current_turn_player_id"],
+            "turn_mode": loads(lobby["content_json"], {}).get("turn_mode", "exploration"),
+            "submitted_player_ids": list(loads(lobby["content_json"], {}).get("round_actions", {})),
             "players": visible_players,
             "content": loads(lobby["content_json"], {}),
             "provider": cfg.llm_provider if principal.role == "host" else None,
             "scene_items": loads(lobby["content_json"], {}).get("scene_items", []),
             "merchant_present": loads(lobby["content_json"], {}).get("merchant_present", False),
             "shop_items": [name for name, info in item_catalog.items() if info["price"] > 0],
+            "surroundings": loads(lobby["content_json"], {}).get("surroundings", []),
             "item_catalog": item_catalog,
         }
         if principal.role == "host":
@@ -230,8 +237,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/lobbies", status_code=201)
     async def create_lobby(payload: LobbyCreate, request: Request, x_creation_key: str | None = Header(default=None)):
-        if cfg.creation_key and not secrets.compare_digest(x_creation_key or "", cfg.creation_key):
+        ticket_hash = token_hash(x_creation_key or "")
+        has_ticket = ticket_hash in creation_tickets
+        if cfg.creation_key and not (secrets.compare_digest(x_creation_key or "", cfg.creation_key) or has_ticket):
             raise HTTPException(status_code=403, detail="Неверный ключ создания кампании")
+        creation_tickets.discard(ticket_hash)
         lobby_id = str(uuid.uuid4())
         host_player_id = str(uuid.uuid4())
         host_token = new_token()
@@ -241,7 +251,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if not await db.fetchone("SELECT id FROM lobbies WHERE code=?", (code,)):
                 break
             code = short_code()
-        content = {"pvp_allowed": payload.pvp_allowed, "fade_to_black": payload.fade_to_black, "scene_items": ["Факел", "Верёвка"], "merchant_present": True,
+        content = {"pvp_allowed": payload.pvp_allowed, "fade_to_black": payload.fade_to_black, "scene_items": ["Факел", "Верёвка", "Кружка"], "surroundings": ["Стол", "Стулья", "Мох", "Кружки"], "merchant_present": True, "turn_mode": "exploration", "round_actions": {},
                    "map_places": [{"name": "Старая дорога", "description": "Путь к заставе", "x": 18, "y": 70}, {"name": "Закрытая застава", "description": "Начало приключения", "x": 39, "y": 52}, {"name": "Долина Межи", "description": "Пограничная земля", "x": 60, "y": 38}, {"name": "Вейра", "description": "Торговый город", "x": 83, "y": 61}, {"name": "Солёное озеро", "description": "След старого договора", "x": 75, "y": 20}]}
         conn = await db.transaction()
         try:
@@ -283,6 +293,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "invite_url": f"{base}/join/{code}",
             "lobby": await public_state(await lobby_by_code(code), Principal("host", lobby_id)),
         }
+
+    @app.post("/api/creation-ticket")
+    async def create_creation_ticket(request: Request):
+        proxied = any(header in request.headers for header in ("cf-connecting-ip", "x-forwarded-for", "forwarded", "x-real-ip"))
+        if request.client is None or request.client.host not in ("127.0.0.1", "::1") or request.url.hostname not in ("127.0.0.1", "localhost") or proxied:
+            raise HTTPException(status_code=403, detail="Ключ можно получить только с компьютера сервера")
+        ticket = new_token()
+        creation_tickets.add(token_hash(ticket))
+        return {"key": ticket}
+
+    @app.delete("/api/lobbies/{code}")
+    async def delete_lobby(code: str, principal: Principal = Depends(current_principal)):
+        lobby = await lobby_by_code(code)
+        require_lobby(principal, lobby)
+        require_host(principal)
+        async with action_locks[lobby["id"]]:
+            folder = safe_lobby_dir(cfg, lobby["id"])
+            shutil.rmtree(folder)
+            await db.execute("DELETE FROM lobbies WHERE id=?", (lobby["id"],))
+        return {"deleted": True}
 
     @app.get("/api/join/{code}")
     async def join_info(code: str):
@@ -413,7 +443,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         now = utc_now()
         await db.execute(
             "UPDATE lobbies SET status='active',invite_open=0,current_turn_player_id=?,campaign_json=?,updated_at=? WHERE id=?",
-            (ready[0]["id"], dumps(campaign), now, lobby["id"]),
+            (None, dumps(campaign), now, lobby["id"]),
         )
         await append_event(lobby["id"], "game_started", {"campaign_title": campaign["title"]})
         intro = (
@@ -438,6 +468,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await append_event(lobby["id"], "gm_thinking", {"text": "Ведущий открывает сцену"})
         opening_context = {"opening": True, "campaign": campaign["public_intro"], "opening_scene": campaign["opening_scene"], "story_goal": campaign["logline"], "gm_truth": campaign["gm_truth"], "universe": compact_context(load_universe(cfg.data_dir), campaign["public_intro"], []), "actor_name": "Ведущий", "action": "Начать сцену", "content": {"fade_to_black": loads(lobby["content_json"], {}).get("fade_to_black", True)}}
         opening = await narrate_with_fallback(lobby["id"], opening_context)
+        if opening.combat or opening.surroundings is not None:
+            content = loads(lobby["content_json"], {})
+            if opening.combat:
+                content["turn_mode"] = "combat"
+            if opening.surroundings is not None:
+                content["surroundings"] = opening.surroundings
+            await db.execute("UPDATE lobbies SET current_turn_player_id=?,content_json=?,updated_at=? WHERE id=?", (ready[0]["id"] if opening.combat else None, dumps(content), utc_now(), lobby["id"]))
         event_id = await append_event(
             lobby["id"], "narration", {"text": opening.narration, "suggestions": opening.suggestions}
         )
@@ -487,11 +524,90 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "total": die + modifier, "dc": dc, "success": die + modifier >= dc,
         }
 
+    def inventory_intent(text: str) -> tuple[str, str] | None:
+        lowered = text.casefold()
+        verbs = (
+            ("steal", r"\b(крад|укра|вору|воров)"),
+            ("sell", r"\b(прода|продам|сбыва)"),
+            ("buy", r"\b(покуп|куплю|купить|купи)"),
+            ("drop", r"\b(выбрас|выкин|броса|оставля)"),
+            ("take", r"\b(беру|возьм|взять|подбир|подним)"),
+        )
+        operation = next((name for name, pattern in verbs if re.search(pattern, lowered)), None)
+        if not operation:
+            return None
+        for item in item_catalog:
+            if all(word[:4].casefold() in lowered for word in item.split()):
+                return operation, item
+        raise HTTPException(status_code=409, detail="Назовите предмет из списка рядом, рюкзака или товаров")
+
+    async def apply_inventory_intent(lobby: dict[str, Any], player_id: str, character: dict[str, Any], operation: str, item: str) -> dict[str, Any]:
+        conn = await db.transaction()
+        try:
+            cursor = await conn.execute("SELECT content_json FROM lobbies WHERE id=?", (lobby["id"],))
+            scene = loads((await cursor.fetchone())["content_json"], {})
+            inventory = list(character.get("inventory", []))
+            available = list(scene.get("scene_items", []))
+            gold = int(character.get("gold", 10))
+            price = item_catalog[item]["price"]
+            weight = sum(item_catalog.get(name, {"weight": 1})["weight"] for name in inventory)
+            if operation in ("take", "buy", "steal") and weight + item_catalog[item]["weight"] > 8:
+                raise HTTPException(status_code=409, detail="В рюкзаке не хватает места")
+            if operation == "take":
+                if item not in available:
+                    raise HTTPException(status_code=409, detail="Этого предмета нет рядом")
+                available.remove(item)
+                inventory.append(item)
+            elif operation == "drop":
+                if item not in inventory:
+                    raise HTTPException(status_code=409, detail="Этого предмета нет в рюкзаке")
+                inventory.remove(item)
+                available.append(item)
+            else:
+                if not scene.get("merchant_present") or price <= 0:
+                    raise HTTPException(status_code=409, detail="Здесь нельзя торговать этим предметом")
+                if operation == "buy":
+                    if gold < price:
+                        raise HTTPException(status_code=409, detail="Не хватает монет")
+                    gold -= price
+                    inventory.append(item)
+                elif operation == "sell":
+                    if item not in inventory:
+                        raise HTTPException(status_code=409, detail="Этого предмета нет в рюкзаке")
+                    inventory.remove(item)
+                    gold += max(1, price // 2)
+                else:
+                    die = secrets.randbelow(20) + 1
+                    modifier = math.floor((character["abilities"]["dex"] - 10) / 2)
+                    success = die + modifier >= 15
+                    if success:
+                        inventory.append(item)
+            character["inventory"] = inventory
+            character["gold"] = gold
+            scene["scene_items"] = available
+            await conn.execute("UPDATE players SET character_json=?,updated_at=? WHERE id=?", (dumps(character), utc_now(), player_id))
+            await conn.execute("UPDATE lobbies SET content_json=?,updated_at=? WHERE id=?", (dumps(scene), utc_now(), lobby["id"]))
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
+        finally:
+            await conn.close()
+        result = {"player_id": player_id, "character_name": character["name"], "operation": operation, "item": item, "gold": gold}
+        if operation == "steal":
+            result.update({"die": die, "modifier": modifier, "dc": 15, "success": success})
+        await append_event(lobby["id"], "inventory", result)
+        return result
+
     @app.post("/api/lobbies/{code}/actions")
     async def submit_action(
         code: str, payload: ActionCreate, principal: Principal = Depends(current_principal)
     ):
         lobby = await lobby_by_code(code)
+        async with action_locks[lobby["id"]]:
+            return await submit_action_locked(lobby, payload, principal)
+
+    async def submit_action_locked(lobby: dict[str, Any], payload: ActionCreate, principal: Principal):
         require_lobby(principal, lobby)
         if principal.role not in ("player", "host") or not principal.player_id:
             raise HTTPException(status_code=403, detail="Действие отправляет участник")
@@ -514,13 +630,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return {"accepted": True, "paused": True, "event_id": event_id}
         if lobby["status"] != "active":
             raise HTTPException(status_code=409, detail="Игра сейчас не активна")
-        if lobby["current_turn_player_id"] != principal.player_id:
+        scene = loads(lobby["content_json"], {})
+        combat = scene.get("turn_mode") == "combat"
+        pending = dict(scene.get("round_actions", {}))
+        if combat and lobby["current_turn_player_id"] != principal.player_id:
             raise HTTPException(status_code=409, detail="Сейчас ход другого игрока")
-        resource_words = ("монет", "золот", "деньг") + tuple(name.casefold() for name in item_catalog)
-        if re.search(r"\b(беру|подбираю|покупаю|продаю|краду|выбрасываю|получаю)\b", payload.text.casefold()) and any(word in payload.text.casefold() for word in resource_words):
-            raise HTTPException(status_code=409, detail="Предметы и монеты меняются через рюкзак и торговлю")
+        if not combat and principal.player_id in pending:
+            raise HTTPException(status_code=409, detail="Ваше действие уже записано; ждём остальных")
+        if re.search(r"\b(получаю|создаю|начисляю|добавляю)\b", payload.text.casefold()) and any(word in payload.text.casefold() for word in ("монет", "золот", "деньг")):
+            raise HTTPException(status_code=409, detail="Монеты можно получить только через игровые события или торговлю")
         character = loads(player["character_json"])
-        roll = roll_for_action(payload.text, character, lobby["difficulty"])
+        intent = inventory_intent(payload.text)
+        roll = None if intent else roll_for_action(payload.text, character, lobby["difficulty"])
+        inventory_result = None
+        if intent:
+            inventory_result = await apply_inventory_intent(lobby, player["id"], character, *intent)
+            lobby = await lobby_by_code(lobby["code"])
+            if intent[0] == "steal":
+                roll = {"check": "stealth", "ability": "dex", "die": inventory_result["die"], "modifier": inventory_result["modifier"], "total": inventory_result["die"] + inventory_result["modifier"], "dc": inventory_result["dc"], "success": inventory_result["success"]}
         try:
             action_event = await append_event(
                 lobby["id"], "player_action",
@@ -534,6 +661,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return {"accepted": True, "duplicate": True, "event_id": duplicate["id"]}
         if roll:
             await append_event(lobby["id"], "roll", {"player_id": player["id"], **roll})
+        if not combat:
+            pending[player["id"]] = {"name": character["name"], "text": payload.text, "roll": roll, "inventory": inventory_result}
+            ready_ids = [row["id"] for row in await db.fetchall("SELECT id FROM players WHERE lobby_id=? AND status='ready' ORDER BY joined_at", (lobby["id"],))]
+            if not all(player_id in pending for player_id in ready_ids):
+                scene = loads(lobby["content_json"], {})
+                scene["round_actions"] = pending
+                await db.execute("UPDATE lobbies SET content_json=?,updated_at=? WHERE id=?", (dumps(scene), utc_now(), lobby["id"]))
+                await append_event(lobby["id"], "round_waiting", {"submitted": len(pending), "total": len(ready_ids)})
+                return {"accepted": True, "waiting": True, "action_event_id": action_event}
+            actions = [pending[player_id] for player_id in ready_ids]
+        else:
+            actions = [{"name": character["name"], "text": payload.text, "roll": roll, "inventory": inventory_result}]
+        model_actions = [{**entry, "text": entry["text"][:1000]} for entry in actions]
         recent_rows = await db.fetchall(
             "SELECT kind,payload_json FROM events WHERE lobby_id=? AND kind IN ('player_action','narration') ORDER BY id DESC LIMIT 6",
             (lobby["id"],),
@@ -554,7 +694,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             for row in party_rows if (hero := loads(row["character_json"], None))
         ]
         context = {
-            "actor_name": character["name"], "action": payload.text, "roll": roll,
+            "actor_name": character["name"] if combat else "Отряд", "action": payload.text[:1000] if combat else "\n".join(f"{a['name']}: {a['text'][:200]}" for a in actions), "roll": roll if combat else None,
+            "actions": model_actions,
+            "turn_mode": "combat" if combat else "exploration",
             "tone": lobby["tone"], "difficulty": lobby["difficulty"], "lore": lobby["lore_public"],
             "universe": compact_context(load_universe(cfg.data_dir), payload.text + " " + lobby["lore_public"], recent),
             "campaign_truth": loads(lobby["campaign_json"], {}).get("gm_truth", ""),
@@ -562,6 +704,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "arc": loads(lobby["campaign_json"], {}).get("arc", []),
             "party": party,
             "content": {"fade_to_black": loads(lobby["content_json"], {}).get("fade_to_black", True)},
+            "scene": {"surroundings": loads(lobby["content_json"], {}).get("surroundings", []), "scene_items": loads(lobby["content_json"], {}).get("scene_items", [])},
         }
         await append_event(lobby["id"], "gm_thinking", {"text": "Ведущий обдумывает последствия"})
         gm = await narrate_with_fallback(lobby["id"], context)
@@ -582,13 +725,46 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "SELECT id FROM players WHERE lobby_id=? AND status='ready' ORDER BY joined_at", (lobby["id"],)
         )
         ids = [row["id"] for row in ready]
-        next_player = ids[(ids.index(player["id"]) + 1) % len(ids)] if ids else None
+        next_combat = gm.combat if gm.combat is not None else combat
+        next_player = ids[(ids.index(player["id"]) + 1) % len(ids)] if next_combat and ids else None
+        scene = loads(lobby["content_json"], {})
+        scene["turn_mode"] = "combat" if next_combat else "exploration"
+        scene["round_actions"] = {}
+        if gm.surroundings is not None:
+            scene["surroundings"] = gm.surroundings
         await db.execute(
-            "UPDATE lobbies SET current_turn_player_id=?,updated_at=? WHERE id=?",
-            (next_player, utc_now(), lobby["id"]),
+            "UPDATE lobbies SET current_turn_player_id=?,content_json=?,updated_at=? WHERE id=?",
+            (next_player, dumps(scene), utc_now(), lobby["id"]),
         )
-        await append_event(lobby["id"], "turn_changed", {"player_id": next_player})
+        await append_event(lobby["id"], "turn_changed", {"player_id": next_player, "mode": scene["turn_mode"]})
         return {"accepted": True, "event_id": narration_event, "action_event_id": action_event}
+
+    @app.post("/api/lobbies/{code}/round/skip")
+    async def skip_absent_players(code: str, principal: Principal = Depends(current_principal)):
+        lobby = await lobby_by_code(code)
+        require_lobby(principal, lobby)
+        require_host(principal)
+        if lobby["status"] != "active":
+            raise HTTPException(status_code=409, detail="Игра сейчас не активна")
+        async with action_locks[lobby["id"]]:
+            lobby = await lobby_by_code(code)
+            scene = loads(lobby["content_json"], {})
+            ready = await db.fetchall("SELECT id FROM players WHERE lobby_id=? AND status='ready' ORDER BY joined_at", (lobby["id"],))
+            if scene.get("turn_mode") == "combat":
+                missing = [lobby["current_turn_player_id"]] if lobby["current_turn_player_id"] else []
+            else:
+                pending = scene.get("round_actions", {})
+                if not pending:
+                    raise HTTPException(status_code=409, detail="Ещё никто не отправил действие")
+                missing = [row["id"] for row in ready if row["id"] not in pending]
+            result = None
+            for player_id in missing:
+                result = await submit_action_locked(
+                    await lobby_by_code(code),
+                    ActionCreate(text="Пропускаю ход по решению хоста", idempotency_key=str(uuid.uuid4())),
+                    Principal("player", lobby["id"], player_id),
+                )
+            return result or {"accepted": True, "skipped": 0}
 
     @app.get("/api/lobbies/{code}/journal")
     async def journal(code: str, principal: Principal = Depends(current_principal)):
@@ -599,7 +775,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             (lobby["id"],),
         )
         clues = [item for item in discoveries if item["kind"] == "clue"]
-        return {"discoveries": discoveries, "clues": clues}
+        approved = await db.fetchall("SELECT summary FROM scene_drafts WHERE lobby_id=? AND status='approved' ORDER BY approved_at DESC LIMIT 20", (lobby["id"],))
+        return {"discoveries": discoveries, "clues": clues, "summaries": [row["summary"] for row in approved]}
 
     @app.get("/api/lobbies/{code}/map")
     async def get_map(code: str, principal: Principal = Depends(current_principal)):
@@ -629,84 +806,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/lobbies/{code}/inventory")
     async def inventory_action(code: str, payload: InventoryAction, principal: Principal = Depends(current_principal)):
+        """Compatibility route; inventory changes now follow the normal text action flow."""
         lobby = await lobby_by_code(code)
-        require_lobby(principal, lobby)
-        if not principal.player_id or lobby["status"] != "active" or lobby["current_turn_player_id"] != principal.player_id:
-            raise HTTPException(status_code=409, detail="Рюкзак можно менять в свой ход")
-        item = payload.item.strip()
-        if item not in item_catalog:
-            raise HTTPException(status_code=404, detail="Такого предмета нет в правилах")
-        conn = await db.transaction()
-        try:
-            player_cursor = await conn.execute("SELECT name,character_json,status FROM players WHERE id=? AND lobby_id=?", (principal.player_id, lobby["id"]))
-            player = await player_cursor.fetchone()
-            if not player or player["status"] != "ready":
-                raise HTTPException(status_code=409, detail="Персонаж не готов")
-            lobby_cursor = await conn.execute("SELECT content_json,current_turn_player_id,status FROM lobbies WHERE id=?", (lobby["id"],))
-            current = await lobby_cursor.fetchone()
-            if current["status"] != "active" or current["current_turn_player_id"] != principal.player_id:
-                raise HTTPException(status_code=409, detail="Сейчас ход другого игрока")
-            character = loads(player["character_json"], {})
-            inventory = list(character.get("inventory", []))
-            scene = loads(current["content_json"], {})
-            available = list(scene.get("scene_items", []))
-            gold = int(character.get("gold", 10))
-            price = item_catalog[item]["price"]
-            weight = sum(item_catalog.get(name, {"weight": 1})["weight"] for name in inventory)
-            carrying = payload.operation in ("take", "buy", "steal")
-            if carrying and weight + item_catalog[item]["weight"] > 8:
-                raise HTTPException(status_code=409, detail="В рюкзаке не хватает места (предел 8 единиц веса)")
-            if payload.operation == "take":
-                if item not in available:
-                    raise HTTPException(status_code=409, detail="Предмета нет рядом")
-                available.remove(item)
-                inventory.append(item)
-            elif payload.operation == "drop":
-                if item not in inventory:
-                    raise HTTPException(status_code=409, detail="Предмета нет в рюкзаке")
-                inventory.remove(item)
-                available.append(item)
-            else:
-                if not scene.get("merchant_present") or price <= 0:
-                    raise HTTPException(status_code=409, detail="Здесь нельзя торговать этим предметом")
-                if payload.operation == "buy":
-                    if gold < price:
-                        raise HTTPException(status_code=409, detail="Не хватает монет")
-                    gold -= price
-                    inventory.append(item)
-                elif payload.operation == "sell":
-                    if item not in inventory:
-                        raise HTTPException(status_code=409, detail="Предмета нет в рюкзаке")
-                    inventory.remove(item)
-                    gold += max(1, price // 2)
-                elif payload.operation == "steal":
-                    die = secrets.randbelow(20) + 1
-                    modifier = math.floor((character["abilities"]["dex"] - 10) / 2)
-                    success = die + modifier >= 15
-                    if success:
-                        inventory.append(item)
-                    ready_cursor = await conn.execute("SELECT id FROM players WHERE lobby_id=? AND status='ready' ORDER BY joined_at", (lobby["id"],))
-                    ready = [row["id"] for row in await ready_cursor.fetchall()]
-                    next_player = ready[(ready.index(principal.player_id) + 1) % len(ready)]
-                    await conn.execute("UPDATE lobbies SET current_turn_player_id=? WHERE id=?", (next_player, lobby["id"]))
-            character["inventory"] = inventory
-            character["gold"] = gold
-            scene["scene_items"] = available
-            await conn.execute("UPDATE players SET character_json=?,updated_at=? WHERE id=?", (dumps(character), utc_now(), principal.player_id))
-            await conn.execute("UPDATE lobbies SET content_json=?,updated_at=? WHERE id=?", (dumps(scene), utc_now(), lobby["id"]))
-            await conn.commit()
-        except Exception:
-            await conn.rollback()
-            raise
-        finally:
-            await conn.close()
-        result = {"player_id": principal.player_id, "character_name": character["name"], "operation": payload.operation, "item": item, "gold": gold}
-        if payload.operation == "steal":
-            result.update({"die": die, "modifier": modifier, "dc": 15, "success": success})
-        await append_event(lobby["id"], "inventory", result)
-        if payload.operation == "steal":
-            await append_event(lobby["id"], "turn_changed", {"player_id": next_player})
-        return {"ok": True, **result}
+        verbs = {"take": "Беру", "drop": "Выбрасываю", "buy": "Покупаю", "sell": "Продаю", "steal": "Краду"}
+        action = ActionCreate(text=f"{verbs[payload.operation]} {payload.item}", idempotency_key=str(uuid.uuid4()))
+        async with action_locks[lobby["id"]]:
+            return await submit_action_locked(lobby, action, principal)
 
     @app.post("/api/lobbies/{code}/scene-items")
     async def place_scene_item(code: str, payload: SceneItemCreate, principal: Principal = Depends(current_principal)):
