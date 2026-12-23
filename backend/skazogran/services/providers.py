@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-import re
+import logging
 from abc import ABC, abstractmethod
 from importlib.resources import files
 from typing import Any
@@ -10,6 +10,22 @@ import httpx
 from pydantic import BaseModel, Field, ValidationError
 
 from ..config import Settings
+
+
+logger = logging.getLogger(__name__)
+
+
+class ProviderTransportError(RuntimeError):
+    """The model endpoint could not complete the request."""
+
+
+class ProviderResponseError(RuntimeError):
+    """The endpoint replied, but its GM response was unusable."""
+
+    def __init__(self, detail: str, *, finish_reason: str | None = None, empty_content: bool = False):
+        super().__init__(detail)
+        self.finish_reason = finish_reason
+        self.empty_content = empty_content
 
 
 class GMResponse(BaseModel):
@@ -86,17 +102,41 @@ class OpenAICompatibleProvider(GMProvider):
             ],
         }
         url = f"{self.settings.llm_base_url.rstrip('/')}/chat/completions"
-        last_error: Exception | None = None
-        for _ in range(2):
+        last_error: ProviderTransportError | ProviderResponseError | None = None
+        for attempt in range(1, 3):
+            finish_reason: str | None = None
+            empty_content = False
             try:
                 async with httpx.AsyncClient(timeout=self.settings.llm_timeout) as client:
                     response = await client.post(url, headers=headers, json=body)
                     response.raise_for_status()
-                    content = response.json()["choices"][0]["message"]["content"]
+                try:
+                    choice = response.json()["choices"][0]
+                    finish_reason = str(choice.get("finish_reason")) if choice.get("finish_reason") is not None else None
+                    content = choice["message"]["content"]
+                    empty_content = not isinstance(content, str) or not content.strip()
+                    if empty_content:
+                        raise ValueError("empty content")
                     return self._parse(content)
-            except (httpx.HTTPError, KeyError, IndexError, ValueError, ValidationError) as exc:
-                last_error = exc
-        raise RuntimeError(f"LLM provider failed: {type(last_error).__name__}")
+                except (AttributeError, KeyError, IndexError, TypeError, ValueError, ValidationError) as exc:
+                    if isinstance(exc, ValidationError):
+                        detail = str(exc.errors(include_input=False))
+                    else:
+                        detail = f"{type(exc).__name__}: {exc}"
+                    last_error = ProviderResponseError(detail, finish_reason=finish_reason, empty_content=empty_content)
+            except httpx.HTTPStatusError as exc:
+                last_error = ProviderTransportError(f"HTTP {exc.response.status_code}")
+            except httpx.TimeoutException as exc:
+                last_error = ProviderTransportError(f"timeout: {type(exc).__name__}")
+            except httpx.RequestError as exc:
+                last_error = ProviderTransportError(f"network: {type(exc).__name__}: {exc}")
+            logger.warning(
+                "GM provider attempt %s/2 failed: category=%s detail=%s finish_reason=%s empty_content=%s",
+                attempt, "response_format" if isinstance(last_error, ProviderResponseError) else "transport",
+                last_error, finish_reason, empty_content,
+            )
+        assert last_error is not None
+        raise last_error
 
     async def summarize_scene(self, events: list[dict[str, str]]) -> dict[str, Any]:
         headers = {"Content-Type": "application/json"}
@@ -128,13 +168,52 @@ class OpenAICompatibleProvider(GMProvider):
 
     @staticmethod
     def _parse(content: str) -> GMResponse:
-        try:
-            return GMResponse.model_validate_json(content)
-        except ValidationError:
-            match = re.search(r"\{.*\}", content, re.DOTALL)
-            if not match:
-                raise
-            return GMResponse.model_validate_json(match.group(0))
+        decoder = json.JSONDecoder()
+        payload: Any = None
+        for start, char in enumerate(content):
+            if char != "{":
+                continue
+            try:
+                candidate, _ = decoder.raw_decode(content[start:])
+            except json.JSONDecodeError:
+                continue
+            if isinstance(candidate, dict):
+                payload = candidate
+                break
+        if payload is None:
+            raise ValueError("no JSON object in content")
+
+        def as_list(value: Any) -> list[Any]:
+            if value is None:
+                return []
+            return value if isinstance(value, list) else [value]
+
+        npc_lines: list[dict[str, str]] = []
+        for line in as_list(payload.get("npc_lines")):
+            if isinstance(line, str):
+                if line.strip():
+                    npc_lines.append({"speaker": "Персонаж", "text": line.strip()})
+            elif isinstance(line, dict):
+                text = line.get("text", line.get("line"))
+                if isinstance(text, str) and text.strip():
+                    speaker = line.get("speaker", line.get("name"))
+                    npc_lines.append({"speaker": speaker.strip() if isinstance(speaker, str) and speaker.strip() else "Персонаж", "text": text.strip()})
+        payload["npc_lines"] = npc_lines
+
+        suggestions: list[str] = []
+        for suggestion in as_list(payload.get("suggestions")):
+            if isinstance(suggestion, dict):
+                suggestion = suggestion.get("text", suggestion.get("suggestion"))
+            if isinstance(suggestion, str) and suggestion.strip():
+                suggestions.append(suggestion.strip())
+        payload["suggestions"] = suggestions
+
+        discoveries: list[dict[str, str]] = []
+        for discovery in as_list(payload.get("discoveries")):
+            if isinstance(discovery, dict):
+                discoveries.append({key: value for key, value in discovery.items() if isinstance(key, str) and isinstance(value, str)})
+        payload["discoveries"] = discoveries
+        return GMResponse.model_validate(payload)
 
 
 def build_provider(settings: Settings) -> GMProvider:

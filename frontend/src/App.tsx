@@ -2,7 +2,7 @@ import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 're
 import {
   BookOpen, Check, ChevronRight, CirclePause, Copy, Crown, Dices, DoorOpen,
   Feather, Loader2, LockKeyhole, MessageSquareText, Mic2, Play, Shield,
-  Sparkles, Swords, UserRoundCheck, Users, Volume2, VolumeX, X,
+  Sparkles, Swords, UserRoundCheck, Users, Volume2, VolumeX, X, Info,
   Map as MapIcon, ScrollText, Backpack, Coins,
 } from 'lucide-react'
 import { api, ApiError } from './api'
@@ -188,6 +188,7 @@ function EventCard({ event, speak }: { event: GameEvent; speak: (text: string) =
   if (event.kind === 'narration') return <article className="narration-card"><div className="narrator-label"><Feather /> ВЕДУЩИЙ <button onClick={() => speak(String(p.text))}><Volume2 /></button></div>{String(p.text).split('\n').map((line, i) => <p key={i}>{line}</p>)}{Array.isArray(p.suggestions) && p.suggestions.length > 0 && <div className="narration-hints"><small>МОЖНО ПОПРОБОВАТЬ</small>{p.suggestions.slice(0, 3).map((hint, i) => <span key={i}>{String(hint)}</span>)}</div>}</article>
   if (event.kind === 'roll') return <div className={`roll-card ${p.success ? 'success' : 'fail'}`}><Dices /><div><strong>{String(p.check).toUpperCase()}</strong><span>d20: {String(p.die)} {Number(p.modifier) >= 0 ? '+' : ''}{String(p.modifier)} = <b>{String(p.total)}</b> · СЛ {String(p.dc)}</span></div><i>{p.success ? 'УСПЕХ' : 'НЕУДАЧА'}</i></div>
   if (event.kind === 'safety_pause') return <div className="safety-card"><CirclePause />{String(p.text)}</div>
+  if (event.kind === 'provider_warning') return <div className="provider-notice"><Info />{String(p.text)}</div>
   if (event.kind === 'game_started') return <div className="system-line"><Sparkles /> Кампания «{String(p.campaign_title)}» начинается</div>
   if (event.kind === 'world_intro') return <article className="intro-card"><span className="kicker">ПРЕЖДЕ ЧЕМ НАЧАТЬ</span><p>{String(p.text)}</p></article>
   if (event.kind === 'game_finished') return <div className="system-line"><BookOpen /> {String(p.text)}</div>

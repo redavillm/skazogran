@@ -4,6 +4,7 @@ import asyncio
 import base64
 import binascii
 import json
+import logging
 import math
 import re
 import secrets
@@ -37,8 +38,11 @@ from .db import Database, dumps, loads, safe_lobby_dir
 from .models import ActionCreate, CanonApproval, CharacterCreate, InventoryAction, JoinRequest, LobbyControl, LobbyCreate, MapPlaceCreate, PlayerDecision, SceneItemCreate
 from .services.campaign import build_campaign, save_campaign
 from .services.hub import ConnectionHub
-from .services.providers import MockGMProvider, build_provider
+from .services.providers import MockGMProvider, ProviderResponseError, ProviderTransportError, build_provider
 from .services.memory import compact_context, load_universe, save_universe
+
+
+logger = logging.getLogger(__name__)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -140,6 +144,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         await hub.publish(lobby_id, event_id)
         return event_id
+
+    async def narrate_with_fallback(lobby_id: str, context: dict[str, Any]):
+        try:
+            return await provider.narrate(context)
+        except ProviderResponseError as exc:
+            logger.error(
+                "GM response format failed: lobby=%s detail=%s finish_reason=%s empty_content=%s",
+                lobby_id, exc, exc.finish_reason, exc.empty_content,
+            )
+            warning = "Ответ модели пришёл в неверном формате; использован резервный Ведущий. Это не остановка сцены."
+        except ProviderTransportError as exc:
+            logger.error("GM connection failed: lobby=%s detail=%s", lobby_id, exc)
+            warning = "Не удалось связаться с моделью; использован резервный Ведущий."
+        except Exception:
+            logger.exception("Unexpected GM provider failure: lobby=%s", lobby_id)
+            warning = "Ведущий временно недоступен; использован резервный ответ."
+        await append_event(lobby_id, "provider_warning", {"text": warning}, "host")
+        return await MockGMProvider().narrate(context)
 
     async def public_state(lobby: dict[str, Any], principal: Principal) -> dict[str, Any]:
         players = await db.fetchall(
@@ -414,12 +436,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 (lobby["id"], kind, name, description, utc_now()),
             )
         await append_event(lobby["id"], "gm_thinking", {"text": "Ведущий открывает сцену"})
-        opening_context = {"opening": True, "campaign": campaign["public_intro"], "opening_scene": campaign["opening_scene"], "story_goal": campaign["logline"], "gm_truth": campaign["gm_truth"], "universe": compact_context(load_universe(cfg.data_dir), campaign["public_intro"], []), "actor_name": "Ведущий", "action": "Начать сцену"}
-        try:
-            opening = await provider.narrate(opening_context)
-        except Exception:
-            opening = await MockGMProvider().narrate(opening_context)
-            await append_event(lobby["id"], "provider_warning", {"text": "Провайдер недоступен; использован локальный fallback."}, "host")
+        opening_context = {"opening": True, "campaign": campaign["public_intro"], "opening_scene": campaign["opening_scene"], "story_goal": campaign["logline"], "gm_truth": campaign["gm_truth"], "universe": compact_context(load_universe(cfg.data_dir), campaign["public_intro"], []), "actor_name": "Ведущий", "action": "Начать сцену", "content": {"fade_to_black": loads(lobby["content_json"], {}).get("fade_to_black", True)}}
+        opening = await narrate_with_fallback(lobby["id"], opening_context)
         event_id = await append_event(
             lobby["id"], "narration", {"text": opening.narration, "suggestions": opening.suggestions}
         )
@@ -543,13 +561,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "story_goal": loads(lobby["campaign_json"], {}).get("logline", ""),
             "arc": loads(lobby["campaign_json"], {}).get("arc", []),
             "party": party,
+            "content": {"fade_to_black": loads(lobby["content_json"], {}).get("fade_to_black", True)},
         }
         await append_event(lobby["id"], "gm_thinking", {"text": "Ведущий обдумывает последствия"})
-        try:
-            gm = await provider.narrate(context)
-        except Exception:
-            gm = await MockGMProvider().narrate(context)
-            await append_event(lobby["id"], "provider_warning", {"text": "Провайдер недоступен; использован локальный fallback."}, "host")
+        gm = await narrate_with_fallback(lobby["id"], context)
         narration_event = await append_event(
             lobby["id"], "narration", {"text": gm.narration, "suggestions": gm.suggestions, "npc_lines": gm.npc_lines}
         )
