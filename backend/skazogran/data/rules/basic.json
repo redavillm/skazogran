@@ -1,0 +1,24 @@
+{
+  "version": "vertical-slice-0.1",
+  "license": "SRD 5.1 CC BY 4.0",
+  "ancestries": {
+    "human": {"name": "Человек", "speed": 30},
+    "dwarf": {"name": "Дварф", "speed": 25, "darkvision": 60},
+    "elf": {"name": "Эльф", "speed": 30, "darkvision": 60}
+  },
+  "classes": {
+    "fighter": {"name": "Воин", "hit_die": 10, "primary": "str", "armor_class": 16},
+    "rogue": {"name": "Плут", "hit_die": 8, "primary": "dex", "armor_class": 14},
+    "cleric": {"name": "Жрец", "hit_die": 8, "primary": "wis", "armor_class": 16},
+    "wizard": {"name": "Волшебник", "hit_die": 6, "primary": "int", "armor_class": 12}
+  },
+  "backgrounds": {
+    "acolyte": "Прислужник",
+    "criminal": "Преступник",
+    "folk_hero": "Народный герой",
+    "sage": "Мудрец",
+    "soldier": "Солдат"
+  },
+  "difficulty_classes": [5, 10, 15, 20, 25, 30]
+}
+
