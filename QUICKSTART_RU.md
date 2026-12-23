@@ -12,8 +12,8 @@
 Скачайте ZIP-архив с GitHub и распакуйте его либо выполните:
 
 ```bash
-git clone <адрес-репозитория>
-cd <папка-проекта>
+git clone https://github.com/redavillm/skazogran.git
+cd skazogran
 ```
 
 ## 3. Запустите
