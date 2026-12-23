@@ -69,6 +69,19 @@ CREATE TABLE IF NOT EXISTS events (
 
 CREATE INDEX IF NOT EXISTS idx_events_lobby_id ON events(lobby_id, id);
 CREATE INDEX IF NOT EXISTS idx_players_lobby ON players(lobby_id, joined_at);
+
+CREATE TABLE IF NOT EXISTS scene_drafts (
+    id TEXT PRIMARY KEY,
+    lobby_id TEXT NOT NULL REFERENCES lobbies(id) ON DELETE CASCADE,
+    summary TEXT NOT NULL,
+    facts_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    from_event_id INTEGER NOT NULL,
+    to_event_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    approved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_scene_drafts_lobby ON scene_drafts(lobby_id, created_at);
 """
 
 

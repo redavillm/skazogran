@@ -10,6 +10,7 @@ Difficulty = Literal["normal", "hard", "nightmare"]
 
 class LobbyCreate(BaseModel):
     name: str = Field(min_length=2, max_length=80)
+    host_name: str = Field(default="Хост", min_length=2, max_length=40)
     description: str = Field(default="", max_length=500)
     max_players: int = Field(default=5, ge=1, le=8)
     difficulty: Difficulty = "hard"
@@ -21,7 +22,7 @@ class LobbyCreate(BaseModel):
     pvp_allowed: bool = False
     fade_to_black: bool = True
 
-    @field_validator("name", "tone", "stop_word")
+    @field_validator("name", "host_name", "tone", "stop_word")
     @classmethod
     def strip_required(cls, value: str) -> str:
         if not value.strip():
@@ -83,4 +84,17 @@ class ProviderCheck(BaseModel):
     base_url: str = Field(max_length=500)
     model: str = Field(max_length=200)
     api_key: str = Field(default="", max_length=500)
+
+
+class CanonApproval(BaseModel):
+    summary: str = Field(min_length=2, max_length=1800)
+    facts: list[str] = Field(default_factory=list, max_length=12)
+
+    @field_validator("facts")
+    @classmethod
+    def validate_facts(cls, value: list[str]) -> list[str]:
+        cleaned = [item.strip() for item in value if item.strip()]
+        if any(len(item) > 400 for item in cleaned):
+            raise ValueError("fact is too long")
+        return cleaned
 

@@ -65,6 +65,7 @@ async def test_full_lobby_character_and_game_flow(client):
     player_state = (await client.get(f"/api/lobbies/{code}", headers=player_headers)).json()
     assert "lore_secret" not in player_state
     assert "campaign" not in player_state
+    assert (await client.get(f"/api/lobbies/{code}/memory", headers=player_headers)).status_code == 403
 
     decision = await client.post(
         f"/api/lobbies/{code}/players/{player['player_id']}/decision",
@@ -133,4 +134,57 @@ async def test_stop_word_pauses_without_calling_game_logic(client):
     assert paused.json()["paused"] is True
     state = (await client.get(f"/api/lobbies/{code}", headers=player_headers)).json()
     assert state["status"] == "paused"
+
+
+@pytest.mark.asyncio
+async def test_host_is_first_player_and_approved_memory_is_shared(client):
+    room = await create_room(client)
+    code = room["code"]
+    headers = {"Authorization": f"Bearer {room['host_token']}"}
+    state = (await client.get(f"/api/lobbies/{code}", headers=headers)).json()
+    assert state["players"][0]["id"] == room["player_id"]
+    assert state["players"][0]["status"] == "approved"
+    created = await client.post(f"/api/lobbies/{code}/character", headers=headers, json={
+        "name": "Торин", "ancestry": "dwarf", "character_class": "fighter",
+        "background": "soldier", "goal": "Сберечь долину",
+        "abilities": {"str": 15, "dex": 10, "con": 14, "int": 8, "wis": 12, "cha": 13},
+    })
+    assert created.status_code == 200, created.text
+    started = await client.post(f"/api/lobbies/{code}/start", headers=headers)
+    assert started.status_code == 200, started.text
+    state = (await client.get(f"/api/lobbies/{code}", headers=headers)).json()
+    assert state["current_turn_player_id"] == room["player_id"]
+    action = await client.post(f"/api/lobbies/{code}/actions", headers=headers, json={
+        "text": "Я вхожу в заставу", "idempotency_key": str(uuid.uuid4()),
+    })
+    assert action.status_code == 200, action.text
+    draft = await client.post(f"/api/lobbies/{code}/memory/scenes", headers=headers)
+    assert draft.status_code == 200, draft.text
+    draft_id = draft.json()["id"]
+    room2 = await create_room(client)
+    headers2 = {"Authorization": f"Bearer {room2['host_token']}"}
+    before = (await client.get(f"/api/lobbies/{room2['code']}/memory", headers=headers2)).json()
+    assert before["universe"]["entries"] == []
+    approved = await client.post(f"/api/lobbies/{code}/memory/drafts/{draft_id}/approve", headers=headers, json={
+        "summary": "Торин обнаружил путь через заставу.", "facts": ["Застава открыта для Торина."],
+    })
+    assert approved.status_code == 200, approved.text
+    after = (await client.get(f"/api/lobbies/{room2['code']}/memory", headers=headers2)).json()
+    assert after["universe"]["entries"][0]["facts"] == ["Застава открыта для Торина."]
+    assert (await client.post(f"/api/lobbies/{code}/memory/drafts/{draft_id}/approve", headers=headers, json={
+        "summary": "Повтор", "facts": [],
+    })).status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_public_room_creation_requires_configured_key(tmp_path):
+    settings = Settings(data_dir=tmp_path, llm_provider="mock", creation_key="only-host", rate_limit_per_minute=1000)
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as session:
+            payload = {"name": "Тихий зал", "host_name": "Олег"}
+            assert (await session.post("/api/lobbies", json=payload)).status_code == 403
+            assert (await session.post("/api/lobbies", json=payload, headers={"X-Creation-Key": "wrong"})).status_code == 403
+            result = await session.post("/api/lobbies", json=payload, headers={"X-Creation-Key": "only-host"})
+            assert result.status_code == 201
 

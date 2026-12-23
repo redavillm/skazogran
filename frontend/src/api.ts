@@ -1,4 +1,4 @@
-import type { GameEvent, Lobby } from './types'
+import type { GameEvent, Lobby, MemoryDraft, UniverseMemory } from './types'
 
 export class ApiError extends Error {
   status: number
@@ -22,7 +22,7 @@ async function request<T>(path: string, options: RequestInit = {}, token?: strin
 }
 
 export const api = {
-  createLobby: (body: object) => request<{host_token: string; code: string; invite_url: string}>('/api/lobbies', { method: 'POST', body: JSON.stringify(body) }),
+  createLobby: (body: object, creationKey = '') => request<{host_token: string; player_id: string; code: string; invite_url: string}>('/api/lobbies', { method: 'POST', headers: creationKey ? { 'X-Creation-Key': creationKey } : {}, body: JSON.stringify(body) }),
   joinInfo: (code: string) => request<Record<string, unknown>>(`/api/join/${code}`),
   join: (code: string, body: object) => request<{player_token: string; player_id: string; status: string}>(`/api/join/${code}`, { method: 'POST', body: JSON.stringify(body) }),
   lobby: (code: string, token: string) => request<Lobby>(`/api/lobbies/${code}`, {}, token),
@@ -32,5 +32,9 @@ export const api = {
   control: (code: string, action: string, token: string) => request(`/api/lobbies/${code}/control`, { method: 'POST', body: JSON.stringify({ action }) }, token),
   action: (code: string, text: string, idempotencyKey: string, token: string) => request(`/api/lobbies/${code}/actions`, { method: 'POST', body: JSON.stringify({ text, idempotency_key: idempotencyKey }) }, token),
   events: (code: string, after: number, token: string) => request<{events: GameEvent[]; last_id: number}>(`/api/lobbies/${code}/events?after=${after}`, {}, token),
+  memory: (code: string, token: string) => request<UniverseMemory>(`/api/lobbies/${code}/memory`, {}, token),
+  draftScene: (code: string, token: string) => request<MemoryDraft>(`/api/lobbies/${code}/memory/scenes`, { method: 'POST' }, token),
+  approveDraft: (code: string, id: string, summary: string, facts: string[], token: string) => request(`/api/lobbies/${code}/memory/drafts/${id}/approve`, { method: 'POST', body: JSON.stringify({ summary, facts }) }, token),
+  rejectDraft: (code: string, id: string, token: string) => request(`/api/lobbies/${code}/memory/drafts/${id}/reject`, { method: 'POST' }, token),
 }
 

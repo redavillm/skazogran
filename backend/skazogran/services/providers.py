@@ -23,6 +23,10 @@ class GMProvider(ABC):
     async def narrate(self, context: dict[str, Any]) -> GMResponse:
         raise NotImplementedError
 
+    async def summarize_scene(self, events: list[dict[str, str]]) -> dict[str, Any]:
+        lines = [item["text"] for item in events if item.get("text")]
+        return {"summary": " ".join(lines)[-1800:] or "Сцена завершена.", "facts": []}
+
 
 class MockGMProvider(GMProvider):
     async def narrate(self, context: dict[str, Any]) -> GMResponse:
@@ -96,6 +100,34 @@ class OpenAICompatibleProvider(GMProvider):
             except (httpx.HTTPError, KeyError, IndexError, ValueError, ValidationError) as exc:
                 last_error = exc
         raise RuntimeError(f"LLM provider failed: {type(last_error).__name__}")
+
+    async def summarize_scene(self, events: list[dict[str, str]]) -> dict[str, Any]:
+        headers = {"Content-Type": "application/json"}
+        if self.settings.llm_api_key:
+            headers["Authorization"] = f"Bearer {self.settings.llm_api_key}"
+        body = {
+            "model": self.settings.llm_model,
+            "temperature": 0.2,
+            "max_tokens": 650,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": "Сожми события игровой сцены. Верни только JSON: summary (до 1000 символов), facts (массив до 8 коротких устойчивых фактов о мире, героях и событиях). Не придумывай факты. Не включай временные детали, не влияющие на будущее."},
+                {"role": "user", "content": json.dumps(events[-24:], ensure_ascii=False)},
+            ],
+        }
+        url = f"{self.settings.llm_base_url.rstrip('/')}/chat/completions"
+        async with httpx.AsyncClient(timeout=self.settings.llm_timeout) as client:
+            response = await client.post(url, headers=headers, json=body)
+            response.raise_for_status()
+            content = response.json()["choices"][0]["message"]["content"]
+        parsed = json.loads(content)
+        if not isinstance(parsed, dict):
+            raise ValueError("Invalid scene summary")
+        summary = str(parsed.get("summary", "")).strip()[:1800]
+        facts = parsed.get("facts", [])
+        if not summary or not isinstance(facts, list):
+            raise ValueError("Invalid scene summary")
+        return {"summary": summary, "facts": [str(f).strip()[:400] for f in facts[:8] if str(f).strip()]}
 
     @staticmethod
     def _parse(content: str) -> GMResponse:

@@ -38,6 +38,20 @@ export interface Lobby {
   players: Player[]
   campaign?: Record<string, unknown> | null
   provider?: string
+  invite_url?: string
+}
+
+export interface MemoryDraft {
+  id: string
+  summary: string
+  facts: string[]
+  status: string
+  created_at: string
+}
+
+export interface UniverseMemory {
+  universe: { version: number; entries: { id: string; campaign: string; summary: string; facts: string[] }[] }
+  drafts: MemoryDraft[]
 }
 
 export interface GameEvent {
