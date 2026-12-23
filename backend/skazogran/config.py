@@ -25,6 +25,11 @@ class Settings(BaseSettings):
     llm_model: str = "qwen2.5:7b"
     llm_api_key: str = ""
     llm_timeout: float = 60.0
+    image_provider: str = "off"
+    image_base_url: str = ""
+    image_model: str = ""
+    image_api_key: str = ""
+    image_timeout: float = 120.0
     token_ttl_days: int = 30
     max_message_chars: int = 4000
     rate_limit_per_minute: int = 120

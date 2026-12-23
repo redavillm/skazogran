@@ -16,6 +16,7 @@ class GMResponse(BaseModel):
     narration: str = Field(min_length=1, max_length=6000)
     npc_lines: list[dict[str, str]] = []
     suggestions: list[str] = []
+    discoveries: list[dict[str, str]] = []
 
 
 class GMProvider(ABC):
@@ -35,12 +36,8 @@ class MockGMProvider(GMProvider):
         roll = context.get("roll")
         opening = context.get("opening", False)
         if opening:
-            text = (
-                "Над затихшей дорогой звенит колокол, хотя ближайшая башня давно лежит в руинах. "
-                "В лужах отражается небо цвета старого серебра, а у запертой заставы вас уже ждёт посыльный без герба. "
-                "Он прижимает к груди промокший футляр и явно боится не вас, а того, что идёт следом."
-            )
-            return GMResponse(narration=text, suggestions=["Осмотреть следы", "Заговорить с посыльным"])
+            text = str(context.get("opening_scene") or "У старой заставы вас ждёт посыльная с важной вестью.")
+            return GMResponse(narration=text, suggestions=["Осмотреть место", "Заговорить со свидетелем"])
 
         if roll:
             total = roll["total"]

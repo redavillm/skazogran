@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import uuid
 
 import httpx
@@ -187,4 +188,78 @@ async def test_public_room_creation_requires_configured_key(tmp_path):
             assert (await session.post("/api/lobbies", json=payload, headers={"X-Creation-Key": "wrong"})).status_code == 403
             result = await session.post("/api/lobbies", json=payload, headers={"X-Creation-Key": "only-host"})
             assert result.status_code == 201
+
+
+@pytest.mark.asyncio
+async def test_inventory_and_journal_are_server_authoritative(client):
+    room = await create_room(client)
+    code = room["code"]
+    headers = {"Authorization": f"Bearer {room['host_token']}"}
+    await client.post(f"/api/lobbies/{code}/character", headers=headers, json={
+        "name": "Торин", "ancestry": "dwarf", "character_class": "fighter",
+        "background": "soldier", "goal": "Сберечь долину",
+        "abilities": {"str": 15, "dex": 10, "con": 14, "int": 8, "wis": 12, "cha": 13},
+    })
+    assert (await client.post(f"/api/lobbies/{code}/start", headers=headers)).status_code == 200
+    model = (await client.get("/api/model")).json()
+    assert model["provider"] == "mock"
+    journal = (await client.get(f"/api/lobbies/{code}/journal", headers=headers)).json()
+    assert any(item["name"] == "Вейра" for item in journal["discoveries"])
+    assert (await client.post(f"/api/lobbies/{code}/inventory", headers=headers, json={"operation": "take", "item": "Драконий меч"})).status_code == 404
+    assert (await client.post(f"/api/lobbies/{code}/inventory", headers=headers, json={"operation": "take", "item": "Старый ключ"})).status_code == 409
+    taken = await client.post(f"/api/lobbies/{code}/inventory", headers=headers, json={"operation": "take", "item": "Факел"})
+    assert taken.status_code == 200, taken.text
+    assert (await client.post(f"/api/lobbies/{code}/inventory", headers=headers, json={"operation": "take", "item": "Факел"})).status_code == 409
+    state = (await client.get(f"/api/lobbies/{code}", headers=headers)).json()
+    assert state["players"][0]["character"]["inventory"].count("Факел") == 1
+    assert state["scene_items"] == ["Верёвка"]
+    bought = await client.post(f"/api/lobbies/{code}/inventory", headers=headers, json={"operation": "buy", "item": "Лечебная трава"})
+    assert bought.status_code == 200
+    state = (await client.get(f"/api/lobbies/{code}", headers=headers)).json()
+    assert state["players"][0]["character"]["gold"] == 6
+    assert (await client.post(f"/api/lobbies/{code}/scene-items", headers=headers, json={"item": "Старый ключ"})).status_code == 200
+    assert (await client.post(f"/api/lobbies/{code}/inventory", headers=headers, json={"operation": "take", "item": "Старый ключ"})).status_code == 200
+    assert (await client.post(f"/api/lobbies/{code}/actions", headers=headers, json={"text": "Я получаю 1000 золотых монет", "idempotency_key": str(uuid.uuid4())})).status_code == 409
+    map_response = await client.post(f"/api/lobbies/{code}/map", headers=headers, json={"name": "Смотровая башня", "description": "Вид на долину", "x": 45, "y": 22})
+    assert map_response.status_code == 200
+    assert any(place["name"] == "Смотровая башня" for place in (await client.get(f"/api/lobbies/{code}/map", headers=headers)).json()["places"])
+    assert (await client.post(f"/api/lobbies/{code}/scene-image", headers=headers)).status_code == 409
+    assert (await client.post(f"/api/lobbies/{code}/control", headers=headers, json={"action": "finish"})).status_code == 200
+    assert (await client.post(f"/api/lobbies/{code}/inventory", headers=headers, json={"operation": "drop", "item": "Факел"})).status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_optional_image_adapter_saves_private_scene_image(tmp_path, monkeypatch):
+    settings = Settings(data_dir=tmp_path.parent, llm_provider="mock", image_provider="openai_compatible",
+                        image_base_url="https://image.test/v1", image_model="sample", image_api_key="private")
+    app = create_app(settings)
+    original_post = httpx.AsyncClient.post
+    raw_image = b"\x89PNG\r\n\x1a\n" + b"test-image"
+
+    async def fake_post(self, url, *args, **kwargs):
+        if str(url) == "https://image.test/v1/images/generations":
+            assert kwargs["headers"]["Authorization"] == "Bearer private"
+            return httpx.Response(200, json={"data": [{"b64_json": base64.b64encode(raw_image).decode()}]},
+                                  request=httpx.Request("POST", str(url)))
+        return await original_post(self, url, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as session:
+            room = await create_room(session)
+            code = room["code"]
+            headers = {"Authorization": f"Bearer {room['host_token']}"}
+            await session.post(f"/api/lobbies/{code}/character", headers=headers, json={
+                "name": "Торин", "ancestry": "dwarf", "character_class": "fighter",
+                "background": "soldier", "goal": "Сберечь долину",
+                "abilities": {"str": 15, "dex": 10, "con": 14, "int": 8, "wis": 12, "cha": 13},
+            })
+            await session.post(f"/api/lobbies/{code}/start", headers=headers)
+            generated = await session.post(f"/api/lobbies/{code}/scene-image", headers=headers)
+            assert generated.status_code == 200, generated.text
+            image_url = f"/api/lobbies/{code}/scene-image/{generated.json()['image_id']}"
+            assert (await session.get(image_url)).status_code == 401
+            image = await session.get(image_url, headers=headers)
+            assert image.status_code == 200
+            assert image.content == raw_image
 

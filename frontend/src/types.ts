@@ -12,6 +12,9 @@ export interface Character {
   max_hp?: number
   armor_class?: number
   abilities?: Record<string, number>
+  inventory?: string[]
+  gold?: number
+  fear?: string
 }
 
 export interface Player {
@@ -39,7 +42,14 @@ export interface Lobby {
   campaign?: Record<string, unknown> | null
   provider?: string
   invite_url?: string
+  scene_items?: string[]
+  shop_items?: string[]
+  merchant_present?: boolean
+  item_catalog?: Record<string, { price: number; weight: number }>
 }
+
+export interface Discovery { kind: 'place' | 'person' | 'clue'; name: string; description: string }
+export interface MapPlace { name: string; description: string; x: number; y: number }
 
 export interface MemoryDraft {
   id: string

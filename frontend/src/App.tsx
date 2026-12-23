@@ -3,10 +3,11 @@ import {
   BookOpen, Check, ChevronRight, CirclePause, Copy, Crown, Dices, DoorOpen,
   Feather, Loader2, LockKeyhole, MessageSquareText, Mic2, Play, Shield,
   Sparkles, Swords, UserRoundCheck, Users, Volume2, VolumeX, X,
+  Map as MapIcon, ScrollText, Backpack, Coins,
 } from 'lucide-react'
 import { api, ApiError } from './api'
 import { useAppStore } from './store'
-import type { GameEvent, Lobby, Player, UniverseMemory } from './types'
+import type { Discovery, GameEvent, Lobby, MapPlace, Player, UniverseMemory } from './types'
 
 const classNames: Record<string, string> = { fighter: 'Воин', rogue: 'Плут', cleric: 'Жрец', wizard: 'Волшебник' }
 const ancestryNames: Record<string, string> = { human: 'Человек', dwarf: 'Дварф', elf: 'Эльф' }
@@ -34,6 +35,14 @@ function Landing() {
   const [code, setCode] = useState(pathCode() ?? '')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [model, setModel] = useState<{ provider: string; model: string; available: boolean } | null>(null)
+  useEffect(() => {
+    let active = true
+    const check = () => api.model().then((result) => { if (active) setModel(result) }).catch(() => { if (active) setModel(null) })
+    check()
+    const timer = window.setInterval(check, 15000)
+    return () => { active = false; clearInterval(timer) }
+  }, [])
 
   async function createLobby(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); setBusy(true); setError('')
@@ -68,6 +77,7 @@ function Landing() {
         <div className="eyebrow"><Sparkles size={15} /> Локальный ИИ-Ведущий</div>
         <h1>Мир помнит.<br/><em>Вы выбираете.</em></h1>
         <p>Текстовые кампании с живыми NPC, честными правилами и полной свободой действий. Ваш компьютер — ваш игровой стол.</p>
+        <div className="model-card"><Sparkles size={17} /><div><strong>Ведущий сейчас: {model?.model ?? 'Проверяем подключение…'}</strong><span>{model ? model.provider === 'mock' ? 'Демонстрационный режим' : model.available ? 'Модель отвечает' : 'Модель недоступна — возможен запасной ответ' : 'Состояние сервера неизвестно'}</span></div></div>
         <div className="hero-actions">
           <button className="button primary large" onClick={() => setMode('host')}><Crown size={18} /> Создать кампанию</button>
           <button className="button ghost large" onClick={() => setMode('join')}><DoorOpen size={18} /> Войти по коду</button>
@@ -175,11 +185,29 @@ function WaitingRoom({ lobby, me, role, refresh }: { lobby: Lobby; me?: Player; 
 function EventCard({ event, speak }: { event: GameEvent; speak: (text: string) => void }) {
   const p = event.payload
   if (event.kind === 'player_action') return <div className="action-card"><div className="avatar small">{String(p.character_name ?? p.player_name).slice(0,1)}</div><div><span>{String(p.character_name ?? p.player_name)}</span><p>{String(p.text)}</p></div></div>
-  if (event.kind === 'narration') return <article className="narration-card"><div className="narrator-label"><Feather /> ВЕДУЩИЙ <button onClick={() => speak(String(p.text))}><Volume2 /></button></div>{String(p.text).split('\n').map((line, i) => <p key={i}>{line}</p>)}</article>
+  if (event.kind === 'narration') return <article className="narration-card"><div className="narrator-label"><Feather /> ВЕДУЩИЙ <button onClick={() => speak(String(p.text))}><Volume2 /></button></div>{String(p.text).split('\n').map((line, i) => <p key={i}>{line}</p>)}{Array.isArray(p.suggestions) && p.suggestions.length > 0 && <div className="narration-hints"><small>МОЖНО ПОПРОБОВАТЬ</small>{p.suggestions.slice(0, 3).map((hint, i) => <span key={i}>{String(hint)}</span>)}</div>}</article>
   if (event.kind === 'roll') return <div className={`roll-card ${p.success ? 'success' : 'fail'}`}><Dices /><div><strong>{String(p.check).toUpperCase()}</strong><span>d20: {String(p.die)} {Number(p.modifier) >= 0 ? '+' : ''}{String(p.modifier)} = <b>{String(p.total)}</b> · СЛ {String(p.dc)}</span></div><i>{p.success ? 'УСПЕХ' : 'НЕУДАЧА'}</i></div>
   if (event.kind === 'safety_pause') return <div className="safety-card"><CirclePause />{String(p.text)}</div>
   if (event.kind === 'game_started') return <div className="system-line"><Sparkles /> Кампания «{String(p.campaign_title)}» начинается</div>
+  if (event.kind === 'world_intro') return <article className="intro-card"><span className="kicker">ПРЕЖДЕ ЧЕМ НАЧАТЬ</span><p>{String(p.text)}</p></article>
+  if (event.kind === 'game_finished') return <div className="system-line"><BookOpen /> {String(p.text)}</div>
+  if (event.kind === 'inventory') return <div className="system-line"><Backpack /> {String(p.character_name)}: {p.operation === 'take' ? 'взял' : p.operation === 'drop' ? 'оставил' : p.operation === 'buy' ? 'купил' : p.operation === 'sell' ? 'продал' : p.success ? 'украл' : 'не смог украсть'} {String(p.item)}</div>
+  if (event.kind === 'gm_thinking') return <div className="thinking-line"><span className="thinking-orb" /> Ведущий обдумывает продолжение <span className="thinking-dots">•••</span></div>
+  if (event.kind === 'scene_image') return <SceneIllustration imageId={String(p.image_id)} caption={String(p.caption)} />
   return null
+}
+
+function SceneIllustration({ imageId, caption }: { imageId: string; caption: string }) {
+  const session = useAppStore((state) => state.session)
+  const [url, setUrl] = useState('')
+  useEffect(() => {
+    if (!session) return
+    let active = true
+    let objectUrl = ''
+    api.sceneImage(session.code, imageId, session.token).then((blob) => { objectUrl = URL.createObjectURL(blob); if (active) setUrl(objectUrl); else URL.revokeObjectURL(objectUrl) }).catch(() => undefined)
+    return () => { active = false; if (objectUrl) URL.revokeObjectURL(objectUrl) }
+  }, [session, imageId])
+  return url ? <figure className="scene-illustration"><img src={url} alt={caption} /><figcaption>{caption}</figcaption></figure> : null
 }
 
 function MemoryPanel({ code, token, close }: { code: string; token: string; close: () => void }) {
@@ -204,6 +232,40 @@ function MemoryPanel({ code, token, close }: { code: string; token: string; clos
   </section></div>
 }
 
+function WorldPanel({ code, token, mode, role, events, close }: { code: string; token: string; mode: 'map' | 'journal'; role: 'host' | 'player'; events: GameEvent[]; close: () => void }) {
+  const [places, setPlaces] = useState<MapPlace[]>([])
+  const [discoveries, setDiscoveries] = useState<Discovery[]>([])
+  const [error, setError] = useState('')
+  const reload = useCallback(async () => {
+    try { const [map, journal] = await Promise.all([api.map(code, token), api.journal(code, token)]); setPlaces(map.places); setDiscoveries(journal.discoveries) }
+    catch (e) { setError(friendlyError(e)) }
+  }, [code, token])
+  useEffect(() => { reload() }, [reload])
+  async function addPlace(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault(); const data = new FormData(event.currentTarget)
+    try { await api.addMapPlace(code, { name: String(data.get('name')), description: String(data.get('description')), x: Number(data.get('x')), y: Number(data.get('y')) }, token); await reload(); event.currentTarget.reset() }
+    catch (e) { setError(friendlyError(e)) }
+  }
+  return <div className="memory-backdrop" onClick={close}><section className="memory-panel world-panel" onClick={(event) => event.stopPropagation()}>
+    <div className="memory-heading"><div><span className="kicker">{mode === 'map' ? 'ПУТИ И МЕСТА' : 'ЗАПИСИ ОТРЯДА'}</span><h2>{mode === 'map' ? 'Карта мира' : 'Дневник путешествия'}</h2></div><button className="icon-button" onClick={close} title="Закрыть"><X /></button></div>
+    {error && <div className="error-box">{error}</div>}
+    {mode === 'map' ? <><div className="map-board"><div className="map-road" />{places.map((place) => <div key={place.name} className="map-pin" style={{ left: `${place.x}%`, top: `${place.y}%` }} title={place.description}><span>✦</span><strong>{place.name}</strong></div>)}</div><p className="muted">Схематичная карта известных путей. Наведите на место для описания.</p>{role === 'host' && <form className="map-form" onSubmit={addPlace}><h3>Добавить место</h3><input name="name" required minLength={2} placeholder="Название" /><input name="description" required minLength={2} placeholder="Краткое описание" /><div className="split"><label>Позиция слева, %<input name="x" type="number" min="5" max="95" defaultValue="50" /></label><label>Позиция сверху, %<input name="y" type="number" min="5" max="95" defaultValue="50" /></label></div><button className="button primary">Отметить на карте</button></form>}</> : <><h3>Открытые места, персонажи и подсказки</h3>{discoveries.map((entry) => <div className="canon-entry" key={`${entry.kind}-${entry.name}`}><small>{entry.kind === 'place' ? 'МЕСТО' : entry.kind === 'person' ? 'ПЕРСОНАЖ' : 'ПОДСКАЗКА'}</small><strong>{entry.name}</strong><p>{entry.description}</p></div>)}<h3>Ход событий</h3>{events.filter((event) => ['world_intro','player_action','narration','inventory'].includes(event.kind)).slice(-20).reverse().map((event) => <div className="diary-line" key={event.id}><small>{event.kind === 'narration' ? 'ВЕДУЩИЙ' : event.kind === 'player_action' ? String(event.payload.character_name) : event.kind === 'inventory' ? 'ПРЕДМЕТ' : 'ВВЕДЕНИЕ'}</small><p>{String(event.payload.text ?? (event.kind === 'inventory' ? `${event.payload.character_name}: ${event.payload.operation} — ${event.payload.item}` : ''))}</p></div>)}</>}
+  </section></div>
+}
+
+function CharacterPanel({ lobby, me, token, close, refresh }: { lobby: Lobby; me?: Player; token: string; close: () => void; refresh: () => void }) {
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [placedItem, setPlacedItem] = useState('Факел')
+  const host = useAppStore((state) => state.session?.role === 'host')
+  const hero = me?.character
+  if (!hero) return null
+  const weight = (hero.inventory ?? []).reduce((total, item) => total + (lobby.item_catalog?.[item]?.weight ?? 1), 0)
+  async function act(operation: string, item: string) { setBusy(true); setError(''); try { await api.inventory(lobby.code, operation, item, token); await refresh() } catch (e) { setError(friendlyError(e)) } finally { setBusy(false) } }
+  async function place() { setBusy(true); setError(''); try { await api.placeSceneItem(lobby.code, placedItem, token); await refresh() } catch (e) { setError(friendlyError(e)) } finally { setBusy(false) } }
+  return <div className="memory-backdrop" onClick={close}><section className="memory-panel character-panel" onClick={(event) => event.stopPropagation()}><div className="memory-heading"><div><span className="kicker">ЛИСТ ГЕРОЯ</span><h2>{hero.name}</h2></div><button className="icon-button" onClick={close}><X /></button></div><p className="muted">{ancestryNames[hero.ancestry]} · {classNames[hero.character_class]} · уровень {hero.level}</p><p>{hero.concept || hero.goal}</p><div className="character-vitals"><span>Здоровье <b>{hero.hp}/{hero.max_hp}</b></span><span>Защита <b>{hero.armor_class}</b></span><span>Монеты <b>{hero.gold ?? 10}</b></span></div><div className="ability-grid">{Object.entries(hero.abilities ?? {}).map(([key, value]) => <div className="ability-chip" key={key}><small>{key.toUpperCase()}</small><strong>{value}</strong></div>)}</div><h3>Рюкзак · вес {weight}/8</h3>{error && <div className="error-box">{error}</div>}{(hero.inventory ?? []).map((item, index) => <div className="item-row" key={`${item}-${index}`}><span>{item}</span><small>вес {lobby.item_catalog?.[item]?.weight ?? 1}</small><button disabled={busy} onClick={() => act('drop', item)}>Выбросить</button>{lobby.merchant_present && <button disabled={busy} onClick={() => act('sell', item)}>Продать</button>}</div>)}<h3>Рядом</h3>{lobby.scene_items?.map((item, index) => <div className="item-row" key={`${item}-${index}`}><span>{item}</span><button disabled={busy} onClick={() => act('take', item)}>Взять</button></div>)}{host && <div className="item-grant"><select value={placedItem} onChange={(event) => setPlacedItem(event.target.value)}>{Object.keys(lobby.item_catalog ?? {}).map((item) => <option key={item}>{item}</option>)}</select><button className="button ghost small" disabled={busy} onClick={place}>Положить рядом</button></div>}{lobby.merchant_present && <><h3>Торговец</h3>{lobby.shop_items?.map((item) => <div className="item-row" key={item}><span>{item}</span><small>{lobby.item_catalog?.[item]?.price} монет</small><button disabled={busy} onClick={() => act('buy', item)}>Купить</button><button disabled={busy} onClick={() => act('steal', item)}>Украсть</button></div>)}</>}<p className="muted">Предметы можно менять только в свой ход. Кража требует проверки и завершает ход.</p></section></div>
+}
+
 function GameView({ lobby, me, refresh }: { lobby: Lobby; me?: Player; refresh: () => void }) {
   const { session, events } = useAppStore()
   const [text, setText] = useState('')
@@ -211,21 +273,30 @@ function GameView({ lobby, me, refresh }: { lobby: Lobby; me?: Player; refresh: 
   const [error, setError] = useState('')
   const [voice, setVoice] = useState(false)
   const [memoryOpen, setMemoryOpen] = useState(false)
+  const [worldOpen, setWorldOpen] = useState<'map' | 'journal' | null>(null)
+  const [characterOpen, setCharacterOpen] = useState(false)
+  const [imageBusy, setImageBusy] = useState(false)
+  const [discoveries, setDiscoveries] = useState<Discovery[]>([])
   const feedRef = useRef<HTMLDivElement>(null)
   const myTurn = !!session?.playerId && lobby.current_turn_player_id === session.playerId
+  useEffect(() => { if (session) api.journal(lobby.code, session.token).then((result) => setDiscoveries(result.discoveries)).catch(() => undefined) }, [lobby.code, session, events.length])
+  const thinking = events.length > 0 && events[events.length - 1].kind === 'gm_thinking'
   useEffect(() => { feedRef.current?.scrollTo({ top: feedRef.current.scrollHeight, behavior: 'smooth' }) }, [events.length])
   function speak(value: string) { if (!voice || !('speechSynthesis' in window)) return; speechSynthesis.cancel(); const utterance = new SpeechSynthesisUtterance(value); utterance.lang = 'ru-RU'; utterance.rate = .94; speechSynthesis.speak(utterance) }
   async function send(event: FormEvent) { event.preventDefault(); if (!text.trim() || !session) return; setBusy(true); setError(''); const value = text.trim(); setText(''); try { await api.action(lobby.code, value, crypto.randomUUID(), session.token); refresh() } catch (e) { setError(friendlyError(e)); setText(value) } finally { setBusy(false) } }
   async function control(action: string) { if (!session) return; try { await api.control(lobby.code, action, session.token); refresh() } catch (e) { setError(friendlyError(e)) } }
+  async function illustrate() { if (!session) return; setImageBusy(true); setError(''); try { await api.generateSceneImage(lobby.code, session.token); await refresh() } catch (e) { setError(friendlyError(e)) } finally { setImageBusy(false) } }
   const current = lobby.players.find((p) => p.id === lobby.current_turn_player_id)
   return <div className="game-shell">
-    <header className="game-header"><Brand compact /><div className="campaign-name"><span>{lobby.name}</span><small>{lobby.status === 'paused' ? 'ПАУЗА' : lobby.tone}</small></div><div className="header-actions"><button className={`icon-button ${voice ? 'active' : ''}`} onClick={() => setVoice(!voice)} title="Озвучка">{voice ? <Volume2 /> : <VolumeX />}</button>{session?.role === 'host' && <><button className="button ghost small" onClick={() => setMemoryOpen(true)}><BookOpen /> Летопись</button><button className="button ghost small" onClick={() => control(lobby.status === 'paused' ? 'resume' : 'pause')}>{lobby.status === 'paused' ? <Play /> : <CirclePause />}{lobby.status === 'paused' ? 'Продолжить' : 'Пауза'}</button></>}</div></header>
-    <aside className="party-sidebar"><span className="kicker">ОТРЯД</span>{lobby.players.filter((p) => p.status === 'ready').map((player) => <div className={`party-member ${player.id === lobby.current_turn_player_id ? 'turn' : ''}`} key={player.id}><div className="avatar">{(player.character?.name || player.name).slice(0,1)}</div><div><strong>{player.character?.name}</strong><span>{classNames[player.character?.character_class ?? '']} · ур. 1</span>{player.character?.hp && <div className="hp"><i style={{width: `${(player.character.hp/(player.character.max_hp || 1))*100}%`}}/></div>}</div>{player.id === lobby.current_turn_player_id && <ChevronRight />}</div>)}</aside>
-    <main className="story-column"><div className="scene-top"><span>ЗАСТАВА НА СТАРОЙ ДОРОГЕ</span><small>Сумерки · сырой ветер</small></div><div className="event-feed" ref={feedRef}>{events.map((event) => <EventCard key={event.id} event={event} speak={speak} />)}{events.length === 0 && <div className="loading-story"><Loader2 className="spin"/> Ведущий раскрывает сцену…</div>}</div>
-      <div className="composer-wrap">{error && <div className="composer-error">{error}</div>}<div className={`turn-banner ${myTurn ? 'mine' : ''}`}>{lobby.status === 'paused' ? 'Игра на паузе' : myTurn ? 'Ваш ход' : `Ход: ${current?.character?.name || current?.name || '—'}`}</div><form className="composer" onSubmit={send}><MessageSquareText/><textarea value={text} onChange={(e) => setText(e.target.value)} placeholder={myTurn ? 'Опишите любое действие…' : 'Дождитесь своего хода…'} disabled={!myTurn || busy || lobby.status !== 'active'} rows={2}/><button disabled={!myTurn || !text.trim() || busy}>{busy ? <Loader2 className="spin"/> : <ChevronRight/>}</button></form><small className="composer-hint">Свободный ввод · Сервер сам определит, нужен ли бросок · Стоп-слово ставит игру на паузу</small></div>
+    <header className="game-header"><Brand compact /><div className="campaign-name"><span>{lobby.name}</span><small>{lobby.status === 'paused' ? 'ПАУЗА' : lobby.status === 'finished' ? 'КАМПАНИЯ ЗАВЕРШЕНА' : lobby.tone}</small></div><div className="header-actions"><button className="icon-button" onClick={() => setCharacterOpen(true)} title="Герой"><Backpack /></button><button className="icon-button" onClick={() => setWorldOpen('map')} title="Карта"><MapIcon /></button><button className="icon-button" onClick={() => setWorldOpen('journal')} title="Дневник"><ScrollText /></button><button className={`icon-button ${voice ? 'active' : ''}`} onClick={() => setVoice(!voice)} title="Озвучка">{voice ? <Volume2 /> : <VolumeX />}</button>{session?.role === 'host' && <><button className="button ghost small" onClick={illustrate} disabled={imageBusy} title="Создать иллюстрацию сцены">{imageBusy ? <Loader2 className="spin" /> : <Sparkles />} Иллюстрация</button><button className="button ghost small" onClick={() => setMemoryOpen(true)}><BookOpen /> Летопись</button>{lobby.status !== 'finished' && <button className="button ghost small" onClick={() => control(lobby.status === 'paused' ? 'resume' : 'pause')}>{lobby.status === 'paused' ? <Play /> : <CirclePause />}{lobby.status === 'paused' ? 'Продолжить' : 'Пауза'}</button>}{lobby.status === 'paused' && <button className="button ghost small" onClick={() => control('finish')}>Завершить</button>}</>}</div></header>
+    <aside className="party-sidebar"><span className="kicker">ОТРЯД</span>{lobby.players.filter((p) => p.status === 'ready').map((player) => <div className={`party-member ${player.id === lobby.current_turn_player_id ? 'turn' : ''}`} key={player.id}><div className="avatar">{(player.character?.name || player.name).slice(0,1)}</div><div><strong>{player.character?.name}</strong><span>{classNames[player.character?.character_class ?? '']} · ур. 1</span>{player.character?.hp && <div className="hp"><i style={{width: `${(player.character.hp/(player.character.max_hp || 1))*100}%`}}/></div>}</div>{player.id === lobby.current_turn_player_id && <ChevronRight />}</div>)}<div className="sidebar-divider"/><span className="kicker">ЗАПОМНИЛИ</span>{discoveries.slice(-10).reverse().map((entry) => <div className="discovery-tip" key={`${entry.kind}-${entry.name}`} tabIndex={0}><span>{entry.kind === 'person' ? '♟' : entry.kind === 'place' ? '⌂' : '✦'} {entry.name}</span><div className="discovery-popover">{entry.description}</div></div>)}<button className="sidebar-link" onClick={() => setWorldOpen('journal')}>Весь дневник →</button></aside>
+    <main className="story-column"><div className="scene-top"><span>ЛЕТОПИСЬ ПУТИ</span><small>{thinking ? 'Ведущий думает…' : 'Ваш выбор меняет мир'}</small></div><div className="event-feed" ref={feedRef}>{events.filter((event) => event.kind !== 'gm_thinking' || event.id === events[events.length - 1]?.id).map((event) => <EventCard key={event.id} event={event} speak={speak} />)}{events.length === 0 && <div className="loading-story"><Loader2 className="spin"/> Ведущий раскрывает сцену…</div>}</div>
+      <div className="composer-wrap">{error && <div className="composer-error">{error}</div>}<div className={`turn-banner ${myTurn ? 'mine' : ''}`}>{lobby.status === 'finished' ? 'Кампания завершена — начните новую историю в той же вселенной' : lobby.status === 'paused' ? 'Игра на паузе' : myTurn ? 'Ваш ход' : `Ход: ${current?.character?.name || current?.name || '—'}`}</div><form className="composer" onSubmit={send}><MessageSquareText/><textarea value={text} onChange={(e) => setText(e.target.value)} placeholder={lobby.status === 'finished' ? 'История завершена' : myTurn ? 'Опишите любое действие…' : 'Дождитесь своего хода…'} disabled={!myTurn || busy || lobby.status !== 'active'} rows={2}/><button disabled={!myTurn || !text.trim() || busy || lobby.status !== 'active'}>{busy ? <Loader2 className="spin"/> : <ChevronRight/>}</button></form><small className="composer-hint">Свободный ввод · Сервер сам определит, нужен ли бросок · Стоп-слово ставит игру на паузу</small></div>
     </main>
-    <aside className="scene-sidebar"><span className="kicker">СЦЕНА</span><div className="scene-stat"><Mic2/><div><strong>Звучит вдалеке</strong><span>Колокол без башни</span></div></div><div className="scene-stat"><Shield/><div><strong>Угроза</strong><span>{lobby.difficulty === 'nightmare' ? 'Смертельная' : lobby.difficulty === 'hard' ? 'Высокая' : 'Умеренная'}</span></div></div><div className="rule-note"><strong>Честная игра</strong><p>Опасность телеграфируется заранее. Броски и модификаторы видны группе.</p></div></aside>
+    <aside className="scene-sidebar"><span className="kicker">ВАШ ГЕРОЙ</span><button className="hero-sheet-button" onClick={() => setCharacterOpen(true)}><div className="avatar">{me?.character?.name.slice(0,1) || '•'}</div><div><strong>{me?.character?.name || 'Герой'}</strong><span>{classNames[me?.character?.character_class ?? '']}</span></div><ChevronRight /></button><div className="scene-stat"><Shield/><div><strong>Здоровье и защита</strong><span>{me?.character?.hp}/{me?.character?.max_hp} ОЗ · КД {me?.character?.armor_class}</span></div></div><div className="scene-stat"><Coins/><div><strong>Монеты</strong><span>{me?.character?.gold ?? 10}</span></div></div><button className="sidebar-link" onClick={() => setCharacterOpen(true)}><Backpack size={15}/> Инвентарь и характеристики →</button><div className="rule-note"><strong>Честная игра</strong><p>Опасность видна заранее. Предметы и монеты меняет только сервер.</p></div></aside>
     {memoryOpen && session?.role === 'host' && <MemoryPanel code={lobby.code} token={session.token} close={() => setMemoryOpen(false)} />}
+    {worldOpen && session && <WorldPanel code={lobby.code} token={session.token} role={session.role} mode={worldOpen} events={events} close={() => setWorldOpen(null)} />}
+    {characterOpen && session && <CharacterPanel lobby={lobby} me={me} token={session.token} close={() => setCharacterOpen(false)} refresh={refresh} />}
   </div>
 }
 
@@ -266,7 +337,7 @@ function SessionApp() {
   if (!lobby || !session) return <div className="fullscreen-loader"><div className="error-box">{error || 'Сессия не найдена'}</div></div>
   const me = lobby.players.find((p) => p.id === session.playerId)
   if (me?.status === 'approved' && !me.character) return <CharacterBuilder code={session.code} token={session.token} onDone={refresh} />
-  if (lobby.status === 'active' || lobby.status === 'paused') return <GameView lobby={lobby} me={me} refresh={refresh} />
+  if (lobby.status === 'active' || lobby.status === 'paused' || lobby.status === 'finished') return <GameView lobby={lobby} me={me} refresh={refresh} />
   return <WaitingRoom lobby={lobby} me={me} role={session.role} refresh={refresh} />
 }
 

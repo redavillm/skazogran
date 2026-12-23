@@ -77,7 +77,23 @@ class ActionCreate(BaseModel):
 
 
 class LobbyControl(BaseModel):
-    action: Literal["pause", "resume", "close_invites", "open_invites"]
+    action: Literal["pause", "resume", "finish", "close_invites", "open_invites"]
+
+
+class InventoryAction(BaseModel):
+    operation: Literal["take", "drop", "buy", "sell", "steal"]
+    item: str = Field(min_length=2, max_length=80)
+
+
+class SceneItemCreate(BaseModel):
+    item: str = Field(min_length=2, max_length=80)
+
+
+class MapPlaceCreate(BaseModel):
+    name: str = Field(min_length=2, max_length=80)
+    description: str = Field(min_length=2, max_length=300)
+    x: int = Field(ge=5, le=95)
+    y: int = Field(ge=5, le=95)
 
 
 class ProviderCheck(BaseModel):

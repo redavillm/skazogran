@@ -1,4 +1,4 @@
-import type { GameEvent, Lobby, MemoryDraft, UniverseMemory } from './types'
+import type { Discovery, GameEvent, Lobby, MapPlace, MemoryDraft, UniverseMemory } from './types'
 
 export class ApiError extends Error {
   status: number
@@ -22,6 +22,7 @@ async function request<T>(path: string, options: RequestInit = {}, token?: strin
 }
 
 export const api = {
+  model: () => request<{ provider: string; model: string; available: boolean }>('/api/model'),
   createLobby: (body: object, creationKey = '') => request<{host_token: string; player_id: string; code: string; invite_url: string}>('/api/lobbies', { method: 'POST', headers: creationKey ? { 'X-Creation-Key': creationKey } : {}, body: JSON.stringify(body) }),
   joinInfo: (code: string) => request<Record<string, unknown>>(`/api/join/${code}`),
   join: (code: string, body: object) => request<{player_token: string; player_id: string; status: string}>(`/api/join/${code}`, { method: 'POST', body: JSON.stringify(body) }),
@@ -36,5 +37,16 @@ export const api = {
   draftScene: (code: string, token: string) => request<MemoryDraft>(`/api/lobbies/${code}/memory/scenes`, { method: 'POST' }, token),
   approveDraft: (code: string, id: string, summary: string, facts: string[], token: string) => request(`/api/lobbies/${code}/memory/drafts/${id}/approve`, { method: 'POST', body: JSON.stringify({ summary, facts }) }, token),
   rejectDraft: (code: string, id: string, token: string) => request(`/api/lobbies/${code}/memory/drafts/${id}/reject`, { method: 'POST' }, token),
+  journal: (code: string, token: string) => request<{ discoveries: Discovery[]; clues: Discovery[] }>(`/api/lobbies/${code}/journal`, {}, token),
+  map: (code: string, token: string) => request<{ places: MapPlace[] }>(`/api/lobbies/${code}/map`, {}, token),
+  addMapPlace: (code: string, place: MapPlace, token: string) => request<MapPlace>(`/api/lobbies/${code}/map`, { method: 'POST', body: JSON.stringify(place) }, token),
+  inventory: (code: string, operation: string, item: string, token: string) => request(`/api/lobbies/${code}/inventory`, { method: 'POST', body: JSON.stringify({ operation, item }) }, token),
+  placeSceneItem: (code: string, item: string, token: string) => request(`/api/lobbies/${code}/scene-items`, { method: 'POST', body: JSON.stringify({ item }) }, token),
+  generateSceneImage: (code: string, token: string) => request(`/api/lobbies/${code}/scene-image`, { method: 'POST' }, token),
+  sceneImage: async (code: string, id: string, token: string): Promise<Blob> => {
+    const response = await fetch(`/api/lobbies/${code}/scene-image/${id}`, { headers: { Authorization: `Bearer ${token}` } })
+    if (!response.ok) throw new ApiError(`Ошибка ${response.status}`, response.status)
+    return response.blob()
+  },
 }
 

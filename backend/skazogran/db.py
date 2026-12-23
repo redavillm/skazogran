@@ -82,6 +82,17 @@ CREATE TABLE IF NOT EXISTS scene_drafts (
     approved_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_scene_drafts_lobby ON scene_drafts(lobby_id, created_at);
+
+CREATE TABLE IF NOT EXISTS discoveries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lobby_id TEXT NOT NULL REFERENCES lobbies(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(lobby_id, kind, name)
+);
+CREATE INDEX IF NOT EXISTS idx_discoveries_lobby ON discoveries(lobby_id, kind, name);
 """
 
 

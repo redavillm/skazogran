@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
 import math
+import re
 import secrets
 import time
 import uuid
@@ -13,6 +16,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import aiosqlite
+import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
@@ -30,7 +34,7 @@ from .auth import (
 )
 from .config import Settings, get_settings
 from .db import Database, dumps, loads, safe_lobby_dir
-from .models import ActionCreate, CanonApproval, CharacterCreate, JoinRequest, LobbyControl, LobbyCreate, PlayerDecision
+from .models import ActionCreate, CanonApproval, CharacterCreate, InventoryAction, JoinRequest, LobbyControl, LobbyCreate, MapPlaceCreate, PlayerDecision, SceneItemCreate
 from .services.campaign import build_campaign, save_campaign
 from .services.hub import ConnectionHub
 from .services.providers import MockGMProvider, build_provider
@@ -43,6 +47,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     hub = ConnectionHub()
     provider = build_provider(cfg)
     universe_lock = asyncio.Lock()
+    item_catalog = {
+        "Дорожный набор": {"price": 5, "weight": 2},
+        "Факел": {"price": 1, "weight": 1},
+        "Верёвка": {"price": 3, "weight": 2},
+        "Лечебная трава": {"price": 4, "weight": 1},
+        "Старый ключ": {"price": 0, "weight": 1},
+    }
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -167,6 +178,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "players": visible_players,
             "content": loads(lobby["content_json"], {}),
             "provider": cfg.llm_provider if principal.role == "host" else None,
+            "scene_items": loads(lobby["content_json"], {}).get("scene_items", []),
+            "merchant_present": loads(lobby["content_json"], {}).get("merchant_present", False),
+            "shop_items": [name for name, info in item_catalog.items() if info["price"] > 0],
+            "item_catalog": item_catalog,
         }
         if principal.role == "host":
             result["lore_secret"] = lobby["lore_secret"]
@@ -177,6 +192,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/health")
     async def health():
         return {"status": "ok", "app": "Сказогрань", "version": "0.1.0"}
+
+    @app.get("/api/model")
+    async def model_status():
+        if cfg.llm_provider == "mock":
+            return {"provider": "mock", "model": "Демонстрационный ведущий", "available": True}
+        available = False
+        try:
+            async with httpx.AsyncClient(timeout=2.5) as client:
+                response = await client.get(f"{cfg.llm_base_url.rstrip('/')}/models")
+                available = response.is_success
+        except httpx.HTTPError:
+            pass
+        return {"provider": cfg.llm_provider, "model": cfg.llm_model, "available": available}
 
     @app.post("/api/lobbies", status_code=201)
     async def create_lobby(payload: LobbyCreate, request: Request, x_creation_key: str | None = Header(default=None)):
@@ -191,7 +219,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if not await db.fetchone("SELECT id FROM lobbies WHERE code=?", (code,)):
                 break
             code = short_code()
-        content = {"pvp_allowed": payload.pvp_allowed, "fade_to_black": payload.fade_to_black}
+        content = {"pvp_allowed": payload.pvp_allowed, "fade_to_black": payload.fade_to_black, "scene_items": ["Факел", "Верёвка"], "merchant_present": True,
+                   "map_places": [{"name": "Старая дорога", "description": "Путь к заставе", "x": 18, "y": 70}, {"name": "Закрытая застава", "description": "Начало приключения", "x": 39, "y": 52}, {"name": "Долина Межи", "description": "Пограничная земля", "x": 60, "y": 38}, {"name": "Вейра", "description": "Торговый город", "x": 83, "y": 61}, {"name": "Солёное озеро", "description": "След старого договора", "x": 75, "y": 20}]}
         conn = await db.transaction()
         try:
             await conn.execute(
@@ -331,7 +360,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         character.update({
             "level": 1, "max_hp": max(1, class_data[0] + con_mod),
             "hp": max(1, class_data[0] + con_mod), "armor_class": class_data[1],
-            "proficiency_bonus": 2, "conditions": [], "inventory": ["Дорожный набор"],
+            "proficiency_bonus": 2, "conditions": [], "inventory": ["Дорожный набор"], "gold": 10,
         })
         await db.execute(
             "UPDATE players SET character_json=?,status='ready',updated_at=? WHERE id=?",
@@ -365,7 +394,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             (ready[0]["id"], dumps(campaign), now, lobby["id"]),
         )
         await append_event(lobby["id"], "game_started", {"campaign_title": campaign["title"]})
-        opening = await provider.narrate({"opening": True, "campaign": campaign["public_intro"], "gm_truth": campaign["gm_truth"], "universe": compact_context(load_universe(cfg.data_dir), campaign["public_intro"], []), "actor_name": "Ведущий", "action": "Начать сцену"})
+        intro = (
+            f"Мир: {campaign['public_intro']} "
+            "Места: Долина Межи — пограничная земля; Вейра — торговый город; Солёное озеро — след старого договора. "
+            "Силы: Смотрители Межи охраняют старый договор, Артель Рассвета ищет новый источник тепла. "
+            f"Сейчас: {campaign['opening_scene']} Цель: {campaign['logline']}"
+        )
+        await append_event(lobby["id"], "world_intro", {"text": intro})
+        for kind, name, description in (
+            ("place", "Старая дорога", "Путь к заставе на границе долины."),
+            ("place", "Закрытая застава", "Ворота, где начинается история."),
+            ("place", "Долина Межи", "Пограничная земля за заставой."),
+            ("place", "Вейра", "Торговый город, где Артель ищет редкие находки."),
+            ("place", "Солёное озеро", "Высохшее озеро с памятью о старом договоре."),
+            ("person", campaign["npcs"][0]["name"], campaign["npcs"][0]["public_description"]),
+        ):
+            await db.execute(
+                "INSERT OR IGNORE INTO discoveries(lobby_id,kind,name,description,created_at) VALUES(?,?,?,?,?)",
+                (lobby["id"], kind, name, description, utc_now()),
+            )
+        await append_event(lobby["id"], "gm_thinking", {"text": "Ведущий открывает сцену"})
+        opening_context = {"opening": True, "campaign": campaign["public_intro"], "opening_scene": campaign["opening_scene"], "story_goal": campaign["logline"], "gm_truth": campaign["gm_truth"], "universe": compact_context(load_universe(cfg.data_dir), campaign["public_intro"], []), "actor_name": "Ведущий", "action": "Начать сцену"}
+        try:
+            opening = await provider.narrate(opening_context)
+        except Exception:
+            opening = await MockGMProvider().narrate(opening_context)
+            await append_event(lobby["id"], "provider_warning", {"text": "Провайдер недоступен; использован локальный fallback."}, "host")
         event_id = await append_event(
             lobby["id"], "narration", {"text": opening.narration, "suggestions": opening.suggestions}
         )
@@ -382,6 +436,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await db.execute("UPDATE lobbies SET status='paused',updated_at=? WHERE id=?", (utc_now(), lobby["id"]))
         elif payload.action == "resume":
             await db.execute("UPDATE lobbies SET status='active',updated_at=? WHERE id=?", (utc_now(), lobby["id"]))
+        elif payload.action == "finish":
+            if lobby["status"] not in ("active", "paused"):
+                raise HTTPException(status_code=409, detail="Кампания не активна")
+            await db.execute("UPDATE lobbies SET status='finished',updated_at=? WHERE id=?", (utc_now(), lobby["id"]))
+            await append_event(lobby["id"], "game_finished", {"text": "Кампания завершена. Герои могут продолжить путь в новой истории той же вселенной."})
         elif payload.action == "close_invites":
             await db.execute("UPDATE lobbies SET invite_open=0,updated_at=? WHERE id=?", (utc_now(), lobby["id"]))
         elif payload.action == "open_invites":
@@ -439,6 +498,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=409, detail="Игра сейчас не активна")
         if lobby["current_turn_player_id"] != principal.player_id:
             raise HTTPException(status_code=409, detail="Сейчас ход другого игрока")
+        resource_words = ("монет", "золот", "деньг") + tuple(name.casefold() for name in item_catalog)
+        if re.search(r"\b(беру|подбираю|покупаю|продаю|краду|выбрасываю|получаю)\b", payload.text.casefold()) and any(word in payload.text.casefold() for word in resource_words):
+            raise HTTPException(status_code=409, detail="Предметы и монеты меняются через рюкзак и торговлю")
         character = loads(player["character_json"])
         roll = roll_for_action(payload.text, character, lobby["difficulty"])
         try:
@@ -478,8 +540,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "tone": lobby["tone"], "difficulty": lobby["difficulty"], "lore": lobby["lore_public"],
             "universe": compact_context(load_universe(cfg.data_dir), payload.text + " " + lobby["lore_public"], recent),
             "campaign_truth": loads(lobby["campaign_json"], {}).get("gm_truth", ""),
+            "story_goal": loads(lobby["campaign_json"], {}).get("logline", ""),
+            "arc": loads(lobby["campaign_json"], {}).get("arc", []),
             "party": party,
         }
+        await append_event(lobby["id"], "gm_thinking", {"text": "Ведущий обдумывает последствия"})
         try:
             gm = await provider.narrate(context)
         except Exception:
@@ -488,6 +553,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         narration_event = await append_event(
             lobby["id"], "narration", {"text": gm.narration, "suggestions": gm.suggestions, "npc_lines": gm.npc_lines}
         )
+        for discovery in gm.discoveries[:4]:
+            kind = discovery.get("kind", "")
+            name = discovery.get("name", "").strip()[:80]
+            description = discovery.get("description", "").strip()[:300]
+            if kind not in ("place", "person", "clue") or not name or not description:
+                continue
+            await db.execute(
+                "INSERT OR IGNORE INTO discoveries(lobby_id,kind,name,description,created_at) VALUES(?,?,?,?,?)",
+                (lobby["id"], kind, name, description, utc_now()),
+            )
         ready = await db.fetchall(
             "SELECT id FROM players WHERE lobby_id=? AND status='ready' ORDER BY joined_at", (lobby["id"],)
         )
@@ -499,6 +574,193 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         await append_event(lobby["id"], "turn_changed", {"player_id": next_player})
         return {"accepted": True, "event_id": narration_event, "action_event_id": action_event}
+
+    @app.get("/api/lobbies/{code}/journal")
+    async def journal(code: str, principal: Principal = Depends(current_principal)):
+        lobby = await lobby_by_code(code)
+        require_lobby(principal, lobby)
+        discoveries = await db.fetchall(
+            "SELECT kind,name,description,created_at FROM discoveries WHERE lobby_id=? ORDER BY id",
+            (lobby["id"],),
+        )
+        clues = [item for item in discoveries if item["kind"] == "clue"]
+        return {"discoveries": discoveries, "clues": clues}
+
+    @app.get("/api/lobbies/{code}/map")
+    async def get_map(code: str, principal: Principal = Depends(current_principal)):
+        lobby = await lobby_by_code(code)
+        require_lobby(principal, lobby)
+        return {"places": loads(lobby["content_json"], {}).get("map_places", [])}
+
+    @app.post("/api/lobbies/{code}/map")
+    async def add_map_place(code: str, payload: MapPlaceCreate, principal: Principal = Depends(current_principal)):
+        lobby = await lobby_by_code(code)
+        require_lobby(principal, lobby)
+        require_host(principal)
+        content = loads(lobby["content_json"], {})
+        places = list(content.get("map_places", []))
+        if len(places) >= 30 or any(place["name"].casefold() == payload.name.casefold() for place in places):
+            raise HTTPException(status_code=409, detail="Место уже есть на карте или карта заполнена")
+        place = payload.model_dump()
+        places.append(place)
+        content["map_places"] = places
+        await db.execute("UPDATE lobbies SET content_json=?,updated_at=? WHERE id=?", (dumps(content), utc_now(), lobby["id"]))
+        await db.execute(
+            "INSERT OR IGNORE INTO discoveries(lobby_id,kind,name,description,created_at) VALUES(?,?,?,?,?)",
+            (lobby["id"], "place", place["name"], place["description"], utc_now()),
+        )
+        await append_event(lobby["id"], "map_place", place)
+        return place
+
+    @app.post("/api/lobbies/{code}/inventory")
+    async def inventory_action(code: str, payload: InventoryAction, principal: Principal = Depends(current_principal)):
+        lobby = await lobby_by_code(code)
+        require_lobby(principal, lobby)
+        if not principal.player_id or lobby["status"] != "active" or lobby["current_turn_player_id"] != principal.player_id:
+            raise HTTPException(status_code=409, detail="Рюкзак можно менять в свой ход")
+        item = payload.item.strip()
+        if item not in item_catalog:
+            raise HTTPException(status_code=404, detail="Такого предмета нет в правилах")
+        conn = await db.transaction()
+        try:
+            player_cursor = await conn.execute("SELECT name,character_json,status FROM players WHERE id=? AND lobby_id=?", (principal.player_id, lobby["id"]))
+            player = await player_cursor.fetchone()
+            if not player or player["status"] != "ready":
+                raise HTTPException(status_code=409, detail="Персонаж не готов")
+            lobby_cursor = await conn.execute("SELECT content_json,current_turn_player_id,status FROM lobbies WHERE id=?", (lobby["id"],))
+            current = await lobby_cursor.fetchone()
+            if current["status"] != "active" or current["current_turn_player_id"] != principal.player_id:
+                raise HTTPException(status_code=409, detail="Сейчас ход другого игрока")
+            character = loads(player["character_json"], {})
+            inventory = list(character.get("inventory", []))
+            scene = loads(current["content_json"], {})
+            available = list(scene.get("scene_items", []))
+            gold = int(character.get("gold", 10))
+            price = item_catalog[item]["price"]
+            weight = sum(item_catalog.get(name, {"weight": 1})["weight"] for name in inventory)
+            carrying = payload.operation in ("take", "buy", "steal")
+            if carrying and weight + item_catalog[item]["weight"] > 8:
+                raise HTTPException(status_code=409, detail="В рюкзаке не хватает места (предел 8 единиц веса)")
+            if payload.operation == "take":
+                if item not in available:
+                    raise HTTPException(status_code=409, detail="Предмета нет рядом")
+                available.remove(item)
+                inventory.append(item)
+            elif payload.operation == "drop":
+                if item not in inventory:
+                    raise HTTPException(status_code=409, detail="Предмета нет в рюкзаке")
+                inventory.remove(item)
+                available.append(item)
+            else:
+                if not scene.get("merchant_present") or price <= 0:
+                    raise HTTPException(status_code=409, detail="Здесь нельзя торговать этим предметом")
+                if payload.operation == "buy":
+                    if gold < price:
+                        raise HTTPException(status_code=409, detail="Не хватает монет")
+                    gold -= price
+                    inventory.append(item)
+                elif payload.operation == "sell":
+                    if item not in inventory:
+                        raise HTTPException(status_code=409, detail="Предмета нет в рюкзаке")
+                    inventory.remove(item)
+                    gold += max(1, price // 2)
+                elif payload.operation == "steal":
+                    die = secrets.randbelow(20) + 1
+                    modifier = math.floor((character["abilities"]["dex"] - 10) / 2)
+                    success = die + modifier >= 15
+                    if success:
+                        inventory.append(item)
+                    ready_cursor = await conn.execute("SELECT id FROM players WHERE lobby_id=? AND status='ready' ORDER BY joined_at", (lobby["id"],))
+                    ready = [row["id"] for row in await ready_cursor.fetchall()]
+                    next_player = ready[(ready.index(principal.player_id) + 1) % len(ready)]
+                    await conn.execute("UPDATE lobbies SET current_turn_player_id=? WHERE id=?", (next_player, lobby["id"]))
+            character["inventory"] = inventory
+            character["gold"] = gold
+            scene["scene_items"] = available
+            await conn.execute("UPDATE players SET character_json=?,updated_at=? WHERE id=?", (dumps(character), utc_now(), principal.player_id))
+            await conn.execute("UPDATE lobbies SET content_json=?,updated_at=? WHERE id=?", (dumps(scene), utc_now(), lobby["id"]))
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            raise
+        finally:
+            await conn.close()
+        result = {"player_id": principal.player_id, "character_name": character["name"], "operation": payload.operation, "item": item, "gold": gold}
+        if payload.operation == "steal":
+            result.update({"die": die, "modifier": modifier, "dc": 15, "success": success})
+        await append_event(lobby["id"], "inventory", result)
+        if payload.operation == "steal":
+            await append_event(lobby["id"], "turn_changed", {"player_id": next_player})
+        return {"ok": True, **result}
+
+    @app.post("/api/lobbies/{code}/scene-items")
+    async def place_scene_item(code: str, payload: SceneItemCreate, principal: Principal = Depends(current_principal)):
+        lobby = await lobby_by_code(code)
+        require_lobby(principal, lobby)
+        require_host(principal)
+        if payload.item not in item_catalog:
+            raise HTTPException(status_code=404, detail="Такого предмета нет в правилах")
+        content = loads(lobby["content_json"], {})
+        items = list(content.get("scene_items", []))
+        if len(items) >= 20:
+            raise HTTPException(status_code=409, detail="Рядом уже слишком много предметов")
+        items.append(payload.item)
+        content["scene_items"] = items
+        await db.execute("UPDATE lobbies SET content_json=?,updated_at=? WHERE id=?", (dumps(content), utc_now(), lobby["id"]))
+        await append_event(lobby["id"], "scene_item", {"item": payload.item})
+        return {"ok": True}
+
+    @app.post("/api/lobbies/{code}/scene-image")
+    async def generate_scene_image(code: str, principal: Principal = Depends(current_principal)):
+        lobby = await lobby_by_code(code)
+        require_lobby(principal, lobby)
+        require_host(principal)
+        if cfg.image_provider != "openai_compatible" or not cfg.image_base_url or not cfg.image_model:
+            raise HTTPException(status_code=409, detail="Провайдер иллюстраций не настроен")
+        last = await db.fetchone(
+            "SELECT payload_json FROM events WHERE lobby_id=? AND kind='narration' ORDER BY id DESC LIMIT 1", (lobby["id"],)
+        )
+        if not last:
+            raise HTTPException(status_code=409, detail="Сначала начните сцену")
+        scene_text = str(loads(last["payload_json"], {}).get("text", ""))[:700]
+        headers = {"Content-Type": "application/json"}
+        if cfg.image_api_key:
+            headers["Authorization"] = f"Bearer {cfg.image_api_key}"
+        body = {"model": cfg.image_model, "prompt": f"Original dark cozy fantasy illustration, torchlit stone and aged parchment palette, atmospheric scene, no text or lettering. Scene: {scene_text}", "size": "1024x1024", "response_format": "b64_json", "n": 1}
+        try:
+            async with httpx.AsyncClient(timeout=cfg.image_timeout) as client:
+                response = await client.post(f"{cfg.image_base_url.rstrip('/')}/images/generations", headers=headers, json=body)
+                response.raise_for_status()
+            encoded = response.json()["data"][0]["b64_json"]
+            raw = base64.b64decode(encoded, validate=True)
+        except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError, binascii.Error):
+            raise HTTPException(status_code=502, detail="Не удалось получить иллюстрацию от провайдера")
+        if len(raw) > 6_000_000:
+            raise HTTPException(status_code=502, detail="Иллюстрация слишком большая")
+        extension = ".png" if raw.startswith(b"\x89PNG\r\n\x1a\n") else ".jpg" if raw.startswith(b"\xff\xd8\xff") else ""
+        if not extension:
+            raise HTTPException(status_code=502, detail="Провайдер вернул неизвестный формат изображения")
+        image_id = str(uuid.uuid4())
+        folder = safe_lobby_dir(cfg, lobby["id"]) / "images"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"{image_id}{extension}").write_bytes(raw)
+        await append_event(lobby["id"], "scene_image", {"image_id": image_id, "caption": scene_text[:160]})
+        return {"image_id": image_id}
+
+    @app.get("/api/lobbies/{code}/scene-image/{image_id}")
+    async def read_scene_image(code: str, image_id: str, principal: Principal = Depends(current_principal)):
+        lobby = await lobby_by_code(code)
+        require_lobby(principal, lobby)
+        try:
+            uuid.UUID(image_id)
+        except ValueError:
+            raise HTTPException(status_code=404, detail="Иллюстрация не найдена")
+        folder = safe_lobby_dir(cfg, lobby["id"]) / "images"
+        for extension in (".png", ".jpg"):
+            path = folder / f"{image_id}{extension}"
+            if path.is_file():
+                return FileResponse(path)
+        raise HTTPException(status_code=404, detail="Иллюстрация не найдена")
 
     @app.get("/api/lobbies/{code}/events")
     async def list_events(
