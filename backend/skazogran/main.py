@@ -6,6 +6,7 @@ import binascii
 import json
 import logging
 import math
+import os
 import re
 import secrets
 import shutil
@@ -19,6 +20,7 @@ from urllib.parse import urlsplit
 
 import aiosqlite
 import httpx
+from pydantic import ValidationError
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
@@ -40,7 +42,8 @@ from .models import ActionCreate, CanonApproval, CharacterCreate, InventoryActio
 from .services.campaign import build_campaign, save_campaign
 from .services.hub import ConnectionHub
 from .services.providers import MockGMProvider, ProviderResponseError, ProviderTransportError, build_provider
-from .services.memory import compact_context, load_universe, save_universe
+from .services.memory import compact_context, filter_universe, load_universe, save_universe
+from .services.worlds import WorldPack, canonical_world_json, read_world_file, world_file, world_hash
 
 
 logger = logging.getLogger(__name__)
@@ -52,6 +55,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     hub = ConnectionHub()
     provider = build_provider(cfg)
     universe_lock = asyncio.Lock()
+    world_lock = asyncio.Lock()
     action_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
     creation_tickets: set[str] = set()
     item_catalog = {
@@ -133,6 +137,43 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Комната не найдена")
         return lobby
 
+    async def world_for_lobby(lobby: dict[str, Any]) -> dict[str, Any] | None:
+        if lobby.get("world_id", "default") == "default":
+            return None
+        row = await db.fetchone("SELECT world_json FROM worlds WHERE world_id=?", (lobby["world_id"],))
+        if not row:
+            raise RuntimeError(f"Мир {lobby['world_id']} отсутствует в реестре")
+        return loads(row["world_json"], {})
+
+    async def register_world(world: WorldPack) -> None:
+        serialized = canonical_world_json(world)
+        digest = world_hash(world)
+        async with world_lock:
+            row = await db.fetchone("SELECT sha256 FROM worlds WHERE world_id=?", (world.world_id,))
+            if row and row["sha256"] != digest:
+                raise HTTPException(status_code=409, detail="Этот world_id уже занят другим содержимым; задайте новую версию с новым ID")
+            try:
+                path = world_file(cfg.data_dir, world.world_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from None
+            if path.exists():
+                try:
+                    existing = read_world_file(path)
+                except (ValueError, ValidationError) as exc:
+                    raise HTTPException(status_code=422, detail=f"Файл мира в папке повреждён: {exc}") from None
+                if world_hash(existing) != digest:
+                    raise HTTPException(status_code=409, detail="Файл с этим world_id в папке отличается от сохранённой версии")
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                temp = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+                try:
+                    temp.write_text(json.dumps(world.model_dump(mode="json"), ensure_ascii=False, indent=2), encoding="utf-8")
+                    os.replace(temp, path)
+                finally:
+                    temp.unlink(missing_ok=True)
+            if not row:
+                await db.execute("INSERT INTO worlds(world_id,sha256,world_json,created_at) VALUES(?,?,?,?)", (world.world_id, digest, serialized, utc_now()))
+
     async def append_event(
         lobby_id: str,
         kind: str,
@@ -168,6 +209,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return await MockGMProvider().narrate(context)
 
     async def public_state(lobby: dict[str, Any], principal: Principal) -> dict[str, Any]:
+        world_row = await db.fetchone("SELECT world_json FROM worlds WHERE world_id=?", (lobby.get("world_id", "default"),)) if lobby.get("world_id", "default") != "default" else None
         players = await db.fetchall(
             "SELECT id,name,status,character_json,joined_at FROM players WHERE lobby_id=? ORDER BY joined_at",
             (lobby["id"],),
@@ -198,6 +240,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "difficulty": lobby["difficulty"],
             "tone": lobby["tone"],
             "lore_public": lobby["lore_public"],
+            "world_id": lobby.get("world_id", "default"),
+            "world_title": loads(world_row["world_json"], {}).get("title") if world_row else "Встроенный мир",
             "status": lobby["status"],
             "invite_open": bool(lobby["invite_open"]),
             "current_turn_player_id": lobby["current_turn_player_id"],
@@ -235,12 +279,45 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             pass
         return {"provider": cfg.llm_provider, "model": cfg.llm_model, "available": available}
 
+    @app.get("/api/worlds")
+    async def list_worlds():
+        worlds = []
+        folder = cfg.data_dir / "worlds"
+        if folder.is_symlink():
+            return {"worlds": worlds}
+        for path in sorted(folder.glob("*.json"))[:100]:
+            try:
+                world = read_world_file(path)
+            except (ValueError, ValidationError, OSError):
+                logger.warning("Skipping invalid world file: %s", path.name)
+                continue
+            worlds.append({"world_id": world.world_id, "title": world.title, "public_intro": world.public_intro[:300]})
+        return {"worlds": worlds}
+
+    @app.get("/api/worlds/guide")
+    async def world_guide():
+        path = Path(__file__).resolve().parents[2] / "docs" / "WORLD_PACK_RU.md"
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Инструкция не найдена в установленном пакете")
+        return FileResponse(path, media_type="text/markdown; charset=utf-8")
+
     @app.post("/api/lobbies", status_code=201)
     async def create_lobby(payload: LobbyCreate, request: Request, x_creation_key: str | None = Header(default=None)):
         ticket_hash = token_hash(x_creation_key or "")
         has_ticket = ticket_hash in creation_tickets
         if cfg.creation_key and not (secrets.compare_digest(x_creation_key or "", cfg.creation_key) or has_ticket):
             raise HTTPException(status_code=403, detail="Неверный ключ создания кампании")
+        world = payload.world_pack
+        if payload.world_id:
+            try:
+                world = read_world_file(world_file(cfg.data_dir, payload.world_id))
+            except (ValueError, ValidationError, OSError) as exc:
+                detail = str(exc)
+                if isinstance(exc, ValidationError):
+                    detail = "; ".join(f"{'.'.join(map(str, issue['loc']))}: {issue['msg']}" for issue in exc.errors(include_input=False)[:4])
+                raise HTTPException(status_code=422, detail=f"Файл мира: {detail}") from None
+        if world:
+            await register_world(world)
         creation_tickets.discard(ticket_hash)
         lobby_id = str(uuid.uuid4())
         host_player_id = str(uuid.uuid4())
@@ -253,15 +330,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             code = short_code()
         content = {"pvp_allowed": payload.pvp_allowed, "fade_to_black": payload.fade_to_black, "scene_items": ["Факел", "Верёвка", "Кружка"], "surroundings": ["Стол", "Стулья", "Мох", "Кружки"], "merchant_present": True, "turn_mode": "exploration", "round_actions": {},
                    "map_places": [{"name": "Старая дорога", "description": "Путь к заставе", "x": 18, "y": 70}, {"name": "Закрытая застава", "description": "Начало приключения", "x": 39, "y": 52}, {"name": "Долина Межи", "description": "Пограничная земля", "x": 60, "y": 38}, {"name": "Вейра", "description": "Торговый город", "x": 83, "y": 61}, {"name": "Солёное озеро", "description": "След старого договора", "x": 75, "y": 20}]}
+        if world:
+            content["surroundings"] = []
+            content["map_places"] = [
+                {"name": place.name, "description": place.description, "x": place.x if place.x is not None else 15 + (index % 5) * 17, "y": place.y if place.y is not None else 20 + (index // 5) * 18}
+                for index, place in enumerate(world.locations)
+            ]
+        lore_public = f"{world.public_intro}\n\n{payload.lore_public}".strip() if world and payload.lore_public else world.public_intro if world else payload.lore_public
         conn = await db.transaction()
         try:
             await conn.execute(
-                "INSERT INTO lobbies(id,code,name,description,max_players,difficulty,tone,lore_public,lore_secret,"
+                "INSERT INTO lobbies(id,code,name,description,max_players,difficulty,tone,lore_public,lore_secret,world_id,"
                 "content_json,host_token_hash,password_hash,stop_word,created_at,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     lobby_id, code, payload.name, payload.description, payload.max_players,
-                    payload.difficulty, payload.tone, payload.lore_public, payload.lore_secret,
+                    payload.difficulty, payload.tone, lore_public, payload.lore_secret, world.world_id if world else "default",
                     dumps(content), token_hash(host_token), hash_password(payload.password),
                     payload.stop_word.casefold(), created, created,
                 ),
@@ -438,7 +522,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not ready:
             raise HTTPException(status_code=409, detail="Нужен хотя бы один готовый персонаж")
         characters = [loads(player["character_json"]) for player in ready]
-        campaign = build_campaign(lobby, characters)
+        world = await world_for_lobby(lobby)
+        campaign = build_campaign(lobby, characters, world)
         save_campaign(safe_lobby_dir(cfg, lobby["id"]), campaign)
         now = utc_now()
         await db.execute(
@@ -446,27 +531,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             (None, dumps(campaign), now, lobby["id"]),
         )
         await append_event(lobby["id"], "game_started", {"campaign_title": campaign["title"]})
-        intro = (
-            f"Мир: {campaign['public_intro']} "
-            "Места: Долина Межи — пограничная земля; Вейра — торговый город; Солёное озеро — след старого договора. "
-            "Силы: Смотрители Межи охраняют старый договор, Артель Рассвета ищет новый источник тепла. "
-            f"Сейчас: {campaign['opening_scene']} Цель: {campaign['logline']}"
-        )
+        if world:
+            places_intro = "; ".join(f"{place['name']} — {place['description']}" for place in campaign["regions"][:4])
+            factions_intro = "; ".join(f"{faction['name']} — {faction['goal']}" for faction in campaign["factions"][:3])
+            intro = f"Мир: {campaign['public_intro']} Места: {places_intro}. "
+            if factions_intro:
+                intro += f"Силы: {factions_intro}. "
+            intro += f"Сейчас: {campaign['opening_scene']} Цель: {campaign['logline']}"
+            discoveries = [("place", place["name"], place["description"]) for place in campaign["regions"]]
+            discoveries += [("person", npc["name"], npc["public_description"]) for npc in campaign["npcs"]]
+        else:
+            intro = (
+                f"Мир: {campaign['public_intro']} "
+                "Места: Долина Межи — пограничная земля; Вейра — торговый город; Солёное озеро — след старого договора. "
+                "Силы: Смотрители Межи охраняют старый договор, Артель Рассвета ищет новый источник тепла. "
+                f"Сейчас: {campaign['opening_scene']} Цель: {campaign['logline']}"
+            )
+            discoveries = [
+                ("place", "Старая дорога", "Путь к заставе на границе долины."),
+                ("place", "Закрытая застава", "Ворота, где начинается история."),
+                ("place", "Долина Межи", "Пограничная земля за заставой."),
+                ("place", "Вейра", "Торговый город, где Артель ищет редкие находки."),
+                ("place", "Солёное озеро", "Высохшее озеро с памятью о старом договоре."),
+                ("person", campaign["npcs"][0]["name"], campaign["npcs"][0]["public_description"]),
+            ]
         await append_event(lobby["id"], "world_intro", {"text": intro})
-        for kind, name, description in (
-            ("place", "Старая дорога", "Путь к заставе на границе долины."),
-            ("place", "Закрытая застава", "Ворота, где начинается история."),
-            ("place", "Долина Межи", "Пограничная земля за заставой."),
-            ("place", "Вейра", "Торговый город, где Артель ищет редкие находки."),
-            ("place", "Солёное озеро", "Высохшее озеро с памятью о старом договоре."),
-            ("person", campaign["npcs"][0]["name"], campaign["npcs"][0]["public_description"]),
-        ):
+        for kind, name, description in discoveries:
             await db.execute(
                 "INSERT OR IGNORE INTO discoveries(lobby_id,kind,name,description,created_at) VALUES(?,?,?,?,?)",
                 (lobby["id"], kind, name, description, utc_now()),
             )
         await append_event(lobby["id"], "gm_thinking", {"text": "Ведущий открывает сцену"})
-        opening_context = {"opening": True, "campaign": campaign["public_intro"], "opening_scene": campaign["opening_scene"], "story_goal": campaign["logline"], "gm_truth": campaign["gm_truth"], "universe": compact_context(load_universe(cfg.data_dir), campaign["public_intro"], []), "actor_name": "Ведущий", "action": "Начать сцену", "content": {"fade_to_black": loads(lobby["content_json"], {}).get("fade_to_black", True)}}
+        opening_context = {"opening": True, "campaign": campaign["public_intro"], "opening_scene": campaign["opening_scene"], "story_goal": campaign["logline"], "gm_truth": campaign["gm_truth"], "universe": compact_context(load_universe(cfg.data_dir), campaign["opening_scene"], [], world_id=lobby.get("world_id", "default"), world=world), "actor_name": "Ведущий", "action": "Начать сцену", "content": {"fade_to_black": loads(lobby["content_json"], {}).get("fade_to_black", True)}}
         opening = await narrate_with_fallback(lobby["id"], opening_context)
         if opening.combat or opening.surroundings is not None:
             content = loads(lobby["content_json"], {})
@@ -693,12 +789,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             {"name": hero["name"], "class": hero["character_class"], "goal": hero.get("goal", "")[:120]}
             for row in party_rows if (hero := loads(row["character_json"], None))
         ]
+        world = await world_for_lobby(lobby)
         context = {
             "actor_name": character["name"] if combat else "Отряд", "action": payload.text[:1000] if combat else "\n".join(f"{a['name']}: {a['text'][:200]}" for a in actions), "roll": roll if combat else None,
             "actions": model_actions,
             "turn_mode": "combat" if combat else "exploration",
-            "tone": lobby["tone"], "difficulty": lobby["difficulty"], "lore": lobby["lore_public"],
-            "universe": compact_context(load_universe(cfg.data_dir), payload.text + " " + lobby["lore_public"], recent),
+            "tone": lobby["tone"], "difficulty": lobby["difficulty"], "lore": lobby["lore_public"][:500],
+            "universe": compact_context(load_universe(cfg.data_dir), payload.text + " " + lobby["lore_public"][:500], recent, world_id=lobby.get("world_id", "default"), world=world),
             "campaign_truth": loads(lobby["campaign_json"], {}).get("gm_truth", ""),
             "story_goal": loads(lobby["campaign_json"], {}).get("logline", ""),
             "arc": loads(lobby["campaign_json"], {}).get("arc", []),
@@ -918,7 +1015,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         for draft in drafts:
             draft["facts"] = loads(draft.pop("facts_json"), [])
-        return {"universe": load_universe(cfg.data_dir), "drafts": drafts}
+        return {"universe": filter_universe(load_universe(cfg.data_dir), lobby.get("world_id", "default")), "drafts": drafts}
 
     @app.post("/api/lobbies/{code}/memory/scenes")
     async def draft_scene(code: str, principal: Principal = Depends(current_principal)):
@@ -974,7 +1071,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if not any(entry.get("id") == draft_id for entry in universe["entries"]):
                 universe["entries"].append({
                     "id": draft_id, "campaign": lobby["name"], "summary": payload.summary.strip(),
-                    "facts": payload.facts, "approved_at": utc_now(),
+                    "facts": payload.facts, "approved_at": utc_now(), "world_id": lobby.get("world_id", "default"),
                 })
                 save_universe(cfg.data_dir, universe)
             await db.execute(

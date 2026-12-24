@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from .services.worlds import WorldPack, WORLD_ID_PATTERN
 
 
 Difficulty = Literal["normal", "hard", "nightmare"]
@@ -21,6 +23,8 @@ class LobbyCreate(BaseModel):
     stop_word: str = Field(default="стоп", min_length=2, max_length=30)
     pvp_allowed: bool = False
     fade_to_black: bool = True
+    world_id: str | None = Field(default=None, pattern=WORLD_ID_PATTERN)
+    world_pack: WorldPack | None = None
 
     @field_validator("name", "host_name", "tone", "stop_word")
     @classmethod
@@ -28,6 +32,12 @@ class LobbyCreate(BaseModel):
         if not value.strip():
             raise ValueError("field cannot be blank")
         return value.strip()
+
+    @model_validator(mode="after")
+    def one_world_source(self) -> LobbyCreate:
+        if self.world_id and self.world_pack:
+            raise ValueError("Выберите файл мира или мир из папки, не оба варианта")
+        return self
 
 
 class JoinRequest(BaseModel):

@@ -34,6 +34,8 @@ export interface Lobby {
   difficulty: string
   tone: string
   lore_public: string
+  world_id: string
+  world_title: string
   lore_secret?: string
   status: 'waiting' | 'ready' | 'active' | 'paused' | 'finished'
   invite_open: boolean

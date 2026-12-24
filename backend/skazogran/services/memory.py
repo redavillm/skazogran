@@ -38,11 +38,32 @@ def relevant_canon(universe: dict[str, Any], query: str, limit: int = 6) -> list
     return [entry for _, entry in ranked[:limit]]
 
 
-def compact_context(universe: dict[str, Any], query: str, recent: list[dict[str, Any]]) -> dict[str, Any]:
+def filter_universe(universe: dict[str, Any], world_id: str = "default") -> dict[str, Any]:
+    return {"version": universe.get("version", 1), "entries": [entry for entry in universe.get("entries", []) if entry.get("world_id", "default") == world_id]}
+
+
+def world_entries(world: dict[str, Any]) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    for location in world.get("locations", []):
+        entries.append({"summary": f"Место {location['name']}: {location['description']}", "facts": [location["secret"]] if location.get("secret") else []})
+    for person in world.get("characters", []):
+        entries.append({"summary": f"Персонаж {person['name']}: {person['description']}", "facts": [person["secret"]] if person.get("secret") else []})
+    for faction in world.get("factions", []):
+        entries.append({"summary": f"Фракция {faction['name']}: {faction['description']}", "facts": [f"Цель: {faction['goal']}"] + ([f"Секрет: {faction['secret']}"] if faction.get("secret") else [])})
+    for fact in world.get("history", []):
+        entries.append({"summary": f"{' '.join(fact.get('tags', []))}: {fact['text']}", "facts": []})
+    return entries
+
+
+def compact_context(universe: dict[str, Any], query: str, recent: list[dict[str, Any]], *, world_id: str = "default", world: dict[str, Any] | None = None) -> dict[str, Any]:
+    approved = filter_universe(universe, world_id)["entries"]
+    choices = (world_entries(world) if world else []) + approved
+    selected = relevant_canon({"entries": choices}, query, limit=5 if world else 6)
+    canon = ([{"summary": world["public_intro"][:500], "facts": []}] if world else []) + [
+        {"summary": entry.get("summary", "")[:500], "facts": [fact[:180] for fact in entry.get("facts", [])[:4]]}
+        for entry in selected
+    ]
     return {
-        "canon": [
-            {"summary": entry.get("summary", "")[:500], "facts": [fact[:180] for fact in entry.get("facts", [])[:4]]}
-            for entry in relevant_canon(universe, query)
-        ],
+        "canon": canon,
         "recent_events": recent[-6:],
     }

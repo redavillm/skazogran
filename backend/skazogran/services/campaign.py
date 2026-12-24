@@ -6,7 +6,9 @@ from pathlib import Path
 from typing import Any
 
 
-def build_campaign(lobby: dict[str, Any], characters: list[dict[str, Any]]) -> dict[str, Any]:
+def build_campaign(lobby: dict[str, Any], characters: list[dict[str, Any]], world: dict[str, Any] | None = None) -> dict[str, Any]:
+    if world is not None:
+        return build_world_campaign(lobby, characters, world)
     heroes = [c["name"] for c in characters]
     lore = lobby.get("lore_public") or "Пограничная земля переживает сезон без рассвета."
     stories = [
@@ -88,6 +90,36 @@ def build_campaign(lobby: dict[str, Any], characters: list[dict[str, Any]]) -> d
         "fronts": ["Смотрители запирают заставу", "Артель запускает опыт"],
         "opening_scene": story["opening"],
         "endings": story["endings"],
+    }
+
+
+def build_world_campaign(lobby: dict[str, Any], characters: list[dict[str, Any]], world: dict[str, Any]) -> dict[str, Any]:
+    index = int(hashlib.sha256(lobby["id"].encode()).hexdigest()[:8], 16) % len(world["scenarios"])
+    scenario = world["scenarios"][index]
+    places = {place["id"]: place for place in world["locations"]}
+    people = {person["id"]: person for person in world.get("characters", [])}
+    opening_npc = people.get(scenario.get("npc_id"))
+    nearby = [person for person in world.get("characters", []) if person.get("location_id") == scenario["location_id"] and person != opening_npc]
+    selected_people = ([opening_npc] if opening_npc else []) + nearby[:2]
+    truths = [world.get("gm_secret", ""), scenario.get("gm_secret", ""), places[scenario["location_id"]].get("secret", ""), lobby.get("lore_secret", "")]
+    return {
+        "version": 1,
+        "world_id": world["world_id"],
+        "title": f"{lobby['name']}: {scenario['title']}",
+        "logline": scenario["goal"],
+        "tone": lobby["tone"],
+        "public_intro": lobby["lore_public"] or world["public_intro"],
+        "regions": [{"id": place["id"], "name": place["name"], "description": place["description"], "x": place.get("x"), "y": place.get("y")} for place in world["locations"]],
+        "arc": scenario.get("clues", [])[:3] + [scenario["goal"]],
+        "gm_truth": "\n".join(truth for truth in truths if truth),
+        "heroes": [hero["name"] for hero in characters],
+        "factions": [{"name": item["name"], "goal": item["goal"], "methods": item["description"], "clock": {"progress": 0, "max": 6, "outcome": item["goal"]}} for item in world.get("factions", [])],
+        "npcs": [{"id": item["id"], "name": item["name"], "public_description": item["description"], "secret": item.get("secret", ""), "goal": "", "fear": "", "knows": []} for item in selected_people],
+        "clues": scenario.get("clues", []),
+        "fronts": [item["goal"] for item in world.get("factions", [])],
+        "opening_scene": scenario["opening_scene"],
+        "starting_location_id": scenario["location_id"],
+        "endings": scenario["endings"],
     }
 
 

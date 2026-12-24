@@ -38,6 +38,10 @@ function Landing() {
   const [busy, setBusy] = useState(false)
   const [creationKey, setCreationKey] = useState('')
   const [model, setModel] = useState<{ provider: string; model: string; available: boolean } | null>(null)
+  const [availableWorlds, setAvailableWorlds] = useState<{ world_id: string; title: string; public_intro: string }[]>([])
+  const [worldChoice, setWorldChoice] = useState('')
+  const [worldFile, setWorldFile] = useState<File | null>(null)
+  const worldFileInput = useRef<HTMLInputElement>(null)
   useEffect(() => {
     let active = true
     const check = () => api.model().then((result) => { if (active) setModel(result) }).catch(() => { if (active) setModel(null) })
@@ -45,20 +49,28 @@ function Landing() {
     const timer = window.setInterval(check, 15000)
     return () => { active = false; clearInterval(timer) }
   }, [])
+  useEffect(() => { if (mode === 'host') api.worlds().then((result) => setAvailableWorlds(result.worlds)).catch(() => setAvailableWorlds([])) }, [mode])
 
   async function createLobby(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); setBusy(true); setError('')
     const form = new FormData(event.currentTarget)
     try {
+      let worldPack: unknown = undefined
+      if (worldFile) {
+        if (worldFile.size > 128 * 1024) throw new Error('Файл мира больше 128 КиБ')
+        try { worldPack = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(await worldFile.arrayBuffer())) } catch { throw new Error('Файл мира должен быть корректным JSON в UTF-8') }
+        if (!worldPack || typeof worldPack !== 'object' || Array.isArray(worldPack)) throw new Error('Корень файла мира должен быть объектом JSON')
+      }
       const result = await api.createLobby({
         name: form.get('name'), host_name: form.get('host_name'), description: form.get('description'), max_players: Number(form.get('max_players')),
         difficulty: form.get('difficulty'), tone: form.get('tone'), lore_public: form.get('lore_public'),
         lore_secret: form.get('lore_secret'), password: form.get('password'), stop_word: form.get('stop_word'),
         pvp_allowed: false, fade_to_black: true,
+        ...(worldPack ? { world_pack: worldPack } : worldChoice ? { world_id: worldChoice } : {}),
       }, String(form.get('creation_key') ?? ''))
       setSession({ code: result.code, token: result.host_token, role: 'host', playerId: result.player_id })
       window.history.pushState({}, '', `/lobby/${result.code}`)
-    } catch (e) { setError(friendlyError(e)) } finally { setBusy(false) }
+    } catch (e) { setError(e instanceof Error ? e.message : friendlyError(e)) } finally { setBusy(false) }
   }
 
   async function joinLobby(event: FormEvent<HTMLFormElement>) {
@@ -117,6 +129,9 @@ function Landing() {
           <label>Ваше имя за игровым столом<input name="host_name" required minLength={2} placeholder="Олег" /></label>
           <div className="split"><label>Мест<select name="max_players" defaultValue="5"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option></select></label><label>Сложность<select name="difficulty" defaultValue="hard"><option value="normal">Normal</option><option value="hard">Hard</option><option value="nightmare">Nightmare</option></select></label></div>
           <label>Короткое описание<input name="description" placeholder="Опасная экспедиция на границе мира" /></label>
+          <label>Мир кампании<select value={worldChoice} onChange={(event) => { setWorldChoice(event.target.value); if (event.target.value) { setWorldFile(null); if (worldFileInput.current) worldFileInput.current.value = '' } }}><option value="">Встроенный мир</option>{availableWorlds.map((world) => <option key={world.world_id} value={world.world_id}>{world.title}</option>)}</select></label>
+          <label>Или загрузите свой JSON мира<input ref={worldFileInput} type="file" accept=".json,application/json" onChange={(event) => { const selected = event.target.files?.[0] ?? null; setWorldFile(selected); if (selected) setWorldChoice('') }} /></label>
+          <p className="muted">Формат и пример: <a href="/api/worlds/guide" target="_blank" rel="noreferrer">инструкция по миру</a>. Файлы из папки data/worlds появятся в списке.</p>
           <label>Ключ создания кампании, если задан на сервере<input name="creation_key" type="text" autoComplete="off" value={creationKey} onChange={(event) => setCreationKey(event.target.value)} placeholder="Только для владельца сервера" /></label>
           {(location.hostname === '127.0.0.1' || location.hostname === 'localhost') && <button className="button ghost small" type="button" onClick={generateCreationKey}>Сгенерировать одноразовый ключ</button>}
           <label>Тон<input name="tone" defaultValue="Мрачное героическое фэнтези" /></label>

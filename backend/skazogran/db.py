@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS lobbies (
     tone TEXT NOT NULL,
     lore_public TEXT NOT NULL DEFAULT '',
     lore_secret TEXT NOT NULL DEFAULT '',
+    world_id TEXT NOT NULL DEFAULT 'default',
     content_json TEXT NOT NULL DEFAULT '{}',
     status TEXT NOT NULL DEFAULT 'waiting',
     invite_open INTEGER NOT NULL DEFAULT 1,
@@ -70,6 +71,13 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_events_lobby_id ON events(lobby_id, id);
 CREATE INDEX IF NOT EXISTS idx_players_lobby ON players(lobby_id, joined_at);
 
+CREATE TABLE IF NOT EXISTS worlds (
+    world_id TEXT PRIMARY KEY,
+    sha256 TEXT NOT NULL,
+    world_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS scene_drafts (
     id TEXT PRIMARY KEY,
     lobby_id TEXT NOT NULL REFERENCES lobbies(id) ON DELETE CASCADE,
@@ -104,8 +112,12 @@ class Database:
     async def initialize(self) -> None:
         self.settings.data_dir.mkdir(parents=True, exist_ok=True)
         (self.settings.data_dir / "lobbies").mkdir(parents=True, exist_ok=True)
+        (self.settings.data_dir / "worlds").mkdir(parents=True, exist_ok=True)
         async with aiosqlite.connect(self.path) as conn:
             await conn.executescript(SCHEMA)
+            columns = {row[1] for row in await (await conn.execute("PRAGMA table_info(lobbies)")).fetchall()}
+            if "world_id" not in columns:
+                await conn.execute("ALTER TABLE lobbies ADD COLUMN world_id TEXT NOT NULL DEFAULT 'default'")
             await conn.commit()
 
     @asynccontextmanager

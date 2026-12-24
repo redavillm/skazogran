@@ -15,7 +15,11 @@ async function request<T>(path: string, options: RequestInit = {}, token?: strin
   const response = await fetch(path, { ...options, headers })
   if (!response.ok) {
     let message = `Ошибка ${response.status}`
-    try { message = (await response.json()).detail ?? message } catch { /* response is not JSON */ }
+    try {
+      const detail = (await response.json()).detail
+      if (typeof detail === 'string') message = detail
+      else if (Array.isArray(detail)) message = detail.slice(0, 3).map((issue) => `${issue.loc?.slice(1).join('.') || 'Файл'}: ${issue.msg}`).join('; ')
+    } catch { /* response is not JSON */ }
     throw new ApiError(message, response.status)
   }
   return response.json() as Promise<T>
@@ -23,6 +27,7 @@ async function request<T>(path: string, options: RequestInit = {}, token?: strin
 
 export const api = {
   model: () => request<{ provider: string; model: string; available: boolean }>('/api/model'),
+  worlds: () => request<{ worlds: { world_id: string; title: string; public_intro: string }[] }>('/api/worlds'),
   creationTicket: () => request<{ key: string }>('/api/creation-ticket', { method: 'POST' }),
   createLobby: (body: object, creationKey = '') => request<{host_token: string; player_id: string; code: string; invite_url: string}>('/api/lobbies', { method: 'POST', headers: creationKey ? { 'X-Creation-Key': creationKey } : {}, body: JSON.stringify(body) }),
   joinInfo: (code: string) => request<Record<string, unknown>>(`/api/join/${code}`),
